@@ -127,6 +127,48 @@ split_joined_values <- function(x) {
   values[nzchar(values)]
 }
 
+normalize_metabolomics_sample_type <- function(value, allowed_types = character()) {
+  value <- trim_scalar(value)
+  if (!nzchar(value)) return("")
+  allowed_types <- trimws(as.character(allowed_types %||% character()))
+  allowed_types <- allowed_types[nzchar(allowed_types)]
+  direct_match <- match(tolower(value), tolower(allowed_types))
+  if (!is.na(direct_match)) return(allowed_types[[direct_match]])
+
+  key <- gsub("[^a-z0-9]+", "", tolower(value))
+  aliases <- c(
+    pellet = "Cell Pellet",
+    cell = "Cell Pellet",
+    cells = "Cell Pellet",
+    cellpellet = "Cell Pellet",
+    supernatant = "Supernatant",
+    supernatent = "Supernatant",
+    tissue = "Tissue",
+    blood = "Blood",
+    serum = "Serum",
+    csf = "CSF"
+  )
+  normalized <- unname(aliases[key])
+  if (length(normalized) == 0 || is.na(normalized) || !nzchar(normalized)) normalized <- value
+  normalized_match <- match(tolower(normalized), tolower(allowed_types))
+  if (!is.na(normalized_match)) allowed_types[[normalized_match]] else normalized
+}
+
+sample_type_counts_from_samples <- function(samples, sample_types = character()) {
+  if (is.null(samples) || nrow(samples) == 0 || !("sample_type" %in% names(samples))) return(integer())
+  values <- trimws(as.character(samples$sample_type))
+  values <- values[!is.na(values) & nzchar(values)]
+  if (length(values) == 0) return(integer())
+  counts <- table(values)
+  sample_types <- trimws(as.character(sample_types %||% character()))
+  sample_types <- sample_types[nzchar(sample_types)]
+  if (length(sample_types) == 0) return(stats::setNames(as.integer(counts), names(counts)))
+  stats::setNames(vapply(sample_types, function(value) {
+    position <- match(value, names(counts))
+    if (is.na(position)) 0L else as.integer(counts[[position]])
+  }, integer(1)), sample_types)
+}
+
 metabolomics_sample_details <- function(project) {
   sample_types <- split_joined_values(project$metabolomics_sample_type)
   if (length(sample_types) == 0) {
@@ -424,7 +466,8 @@ calculate_project_cost <- function(
   project,
   additional_cost = NULL,
   technical_replicates = NULL,
-  use_snapshot = TRUE
+  use_snapshot = TRUE,
+  samples = NULL
 ) {
   options <- project_pricing_options(project)
   snapshot_project_cost <- suppressWarnings(as.numeric(project$project_type_unit_cost %||% NA_real_))
@@ -457,7 +500,6 @@ calculate_project_cost <- function(
   } else {
     numeric()
   }
-  sample_unit_cost <- sum(sample_unit_costs)
   biological_samples <- suppressWarnings(as.integer(project$num_samples %||% 1L))
   if (is.na(biological_samples) || biological_samples < 1) biological_samples <- 1L
   technical_count <- if (is.null(technical_replicates)) {
@@ -468,13 +510,28 @@ calculate_project_cost <- function(
   if (is.na(technical_count) || technical_count < 1) technical_count <- 1L
   billable_units <- biological_samples * technical_count
   project_subtotal <- billable_units * project_unit_cost
+  sample_counts <- sample_type_counts_from_samples(samples, sample_values)
+  has_complete_sample_counts <-
+    length(sample_values) > 0 &&
+    length(sample_counts) == length(sample_values) &&
+    sum(sample_counts) == biological_samples &&
+    all(sample_counts > 0)
+  biological_counts <- if (has_complete_sample_counts) {
+    as.integer(sample_counts)
+  } else {
+    rep.int(biological_samples, length(sample_unit_costs))
+  }
+  sample_billable_units <- biological_counts * technical_count
   sample_rows <- data.frame(
     label = names(sample_unit_costs),
+    biological_samples = biological_counts,
+    quantity = sample_billable_units,
     unit_cost = as.numeric(sample_unit_costs),
-    subtotal = billable_units * as.numeric(sample_unit_costs),
+    subtotal = sample_billable_units * as.numeric(sample_unit_costs),
     stringsAsFactors = FALSE
   )
   sample_subtotal <- sum(sample_rows$subtotal)
+  sample_unit_cost <- if (billable_units > 0) sample_subtotal / billable_units else 0
   base_cost <- project_subtotal + sample_subtotal
   additional <- if (is.null(additional_cost)) {
     suppressWarnings(as.numeric(project$additional_cost %||% 0))
@@ -504,6 +561,8 @@ cost_breakdown_sample_rows <- function(breakdown) {
   if (!is.null(rows) && is.data.frame(rows) && nrow(rows) > 0) return(rows)
   data.frame(
     label = first_non_empty(breakdown$sample_label, "Sample type"),
+    biological_samples = suppressWarnings(as.integer(breakdown$biological_samples %||% 0)),
+    quantity = suppressWarnings(as.integer(breakdown$billable_units %||% 0)),
     unit_cost = suppressWarnings(as.numeric(breakdown$sample_unit_cost %||% 0)),
     subtotal = suppressWarnings(as.numeric(breakdown$sample_subtotal %||% 0)),
     stringsAsFactors = FALSE
@@ -539,7 +598,7 @@ project_cost_breakdown_ui <- function(project, breakdown, additional_comment = "
     tags$tr(
       tags$th(sample_rows$label[[i]]),
       tags$td(paste0(
-        breakdown$billable_units, " × ", format_euro(sample_rows$unit_cost[[i]]),
+        sample_rows$quantity[[i]], " × ", format_euro(sample_rows$unit_cost[[i]]),
         " = ", format_euro(sample_rows$subtotal[[i]])
       ))
     )
@@ -1663,10 +1722,22 @@ write_project_report_pdf <- function(
     key_value("Buffer / solvent", scalar_text(project$sample_buffer))
     if (is_metabolomics_report) {
       metabolomics_details <- metabolomics_sample_details(project)
+      metabolomics_counts <- sample_type_counts_from_samples(
+        samples,
+        metabolomics_details$sample_type
+      )
       for (i in seq_len(nrow(metabolomics_details))) {
+        sample_type <- metabolomics_details$sample_type[[i]]
+        sample_count <- if (sample_type %in% names(metabolomics_counts)) {
+          metabolomics_counts[[sample_type]]
+        } else {
+          0L
+        }
+        count_text <- if (sample_count == 1L) "1 sample" else paste(sample_count, "samples")
         key_value(
-          metabolomics_details$sample_type[[i]],
+          sample_type,
           paste(
+            paste0(count_text, ";"),
             metabolomics_details$value_label[[i]],
             metabolomics_value_with_unit(
               metabolomics_details$value[[i]],
@@ -1740,7 +1811,7 @@ write_project_report_pdf <- function(
   for (i in seq_len(nrow(sample_cost_rows))) {
     cost_row(
       sample_cost_rows$label[[i]],
-      paste(cost_breakdown$billable_units, "x", pdf_currency(sample_cost_rows$unit_cost[[i]])),
+      paste(sample_cost_rows$quantity[[i]], "x", pdf_currency(sample_cost_rows$unit_cost[[i]])),
       pdf_currency(sample_cost_rows$subtotal[[i]])
     )
   }
@@ -1764,6 +1835,7 @@ write_project_report_pdf <- function(
     for (i in seq_len(nrow(samples))) {
       sample_label <- first_non_empty(samples$tube_id[[i]], paste("Sample", i))
       detail_parts <- c(
+        if ("sample_type" %in% names(samples)) trim_scalar(samples$sample_type[[i]]) else "",
         trim_scalar(samples$condition[[i]]),
         if (nzchar(trim_scalar(samples$replicate[[i]]))) paste("replicate", trim_scalar(samples$replicate[[i]])) else "",
         if (as.integer(samples$is_control[[i]] %||% 0) == 1) "control" else "",
@@ -2048,7 +2120,12 @@ send_ms_cost_estimation_email <- function(con, project, report_file = NULL) {
   contact <- resolve_project_user_contact(con, project)
   recipients <- contact$email
   cost_text <- format_cost_value(project$total_cost)
-  breakdown <- calculate_project_cost(con, project, use_snapshot = TRUE)
+  breakdown <- calculate_project_cost(
+    con,
+    project,
+    use_snapshot = TRUE,
+    samples = load_project_samples(con, project$id[[1]])
+  )
   sample_cost_rows <- cost_breakdown_sample_rows(breakdown)
   sample_cost_html <- paste(vapply(seq_len(nrow(sample_cost_rows)), function(i) {
     paste0(
@@ -2196,7 +2273,7 @@ detect_table_separator <- function(path) {
   separators[[which.max(counts)]]
 }
 
-read_sample_table_upload <- function(upload, project_type, num_samples = NULL, required = TRUE) {
+read_sample_table_upload <- function(upload, project_type, num_samples = NULL, required = TRUE, selected_sample_types = NULL) {
   if (is.null(upload) || nrow(upload) == 0) {
     if (!isTRUE(required)) return(list(errors = character(), table = NULL))
     return(list(errors = "Sample overview table upload is required.", table = NULL))
@@ -2326,6 +2403,34 @@ read_sample_table_upload <- function(upload, project_type, num_samples = NULL, r
     table[[col]] <- trimws(as.character(table[[col]]))
   }
 
+  if (identical(trim_scalar(project_type), "metabolomics") && "Sample type" %in% names(table)) {
+    selected_types <- trimws(as.character(selected_sample_types %||% character()))
+    selected_types <- selected_types[nzchar(selected_types)]
+    normalized_types <- vapply(
+      table[["Sample type"]],
+      normalize_metabolomics_sample_type,
+      character(1),
+      allowed_types = selected_types
+    )
+    table[["Sample type"]] <- normalized_types
+    if (length(selected_types) > 0) {
+      unexpected <- setdiff(unique(normalized_types[nzchar(normalized_types)]), selected_types)
+      missing <- setdiff(selected_types, unique(normalized_types[nzchar(normalized_types)]))
+      if (length(unexpected) > 0) {
+        errors <- c(errors, paste0(
+          "Sample type values in the sample overview table do not match the selected project sample types: ",
+          paste(unexpected, collapse = ", "), "."
+        ))
+      }
+      if (length(missing) > 0) {
+        errors <- c(errors, paste0(
+          "The following selected sample types have no rows in the sample overview table: ",
+          paste(missing, collapse = ", "), "."
+        ))
+      }
+    }
+  }
+
   list(errors = errors[nzchar(errors)], table = if (length(errors) > 0) NULL else table)
 }
 
@@ -2337,6 +2442,7 @@ sample_rows_from_table <- function(sample_table) {
       condition = character(),
       replicate = character(),
       is_control = integer(),
+      sample_type = character(),
       description = character(),
       stringsAsFactors = FALSE
     ))
@@ -2370,6 +2476,7 @@ sample_rows_from_table <- function(sample_table) {
     condition = value_column("Condition"),
     replicate = value_column("Replicate"),
     is_control = as.integer(tolower(value_column("Control?")) == "yes"),
+    sample_type = value_column("Sample type"),
     description = combined_description,
     stringsAsFactors = FALSE
   )
@@ -2677,13 +2784,69 @@ load_project_status_history <- function(con, project_id) {
   ", params = list(project_id))
 }
 
+backfill_project_sample_types <- function(con, project_id, samples) {
+  if (nrow(samples) == 0 || any(nzchar(trimws(as.character(samples$sample_type))))) return(invisible(FALSE))
+  project <- dbGetQuery(
+    con,
+    "SELECT project_type, metabolomics_sample_type FROM projects WHERE id = ? LIMIT 1",
+    params = list(project_id)
+  )
+  if (nrow(project) == 0 || !identical(trim_scalar(project$project_type), "metabolomics")) return(invisible(FALSE))
+  stored <- dbGetQuery(
+    con,
+    "SELECT path FROM project_files WHERE project_id = ? AND file_type = 'sample_table' ORDER BY id DESC LIMIT 1",
+    params = list(project_id)
+  )
+  if (nrow(stored) == 0 || !file.exists(stored$path[[1]])) return(invisible(FALSE))
+  separator <- detect_table_separator(stored$path[[1]])
+  table <- tryCatch(
+    utils::read.table(
+      stored$path[[1]],
+      header = TRUE,
+      sep = separator,
+      quote = "\"",
+      comment.char = "",
+      check.names = FALSE,
+      stringsAsFactors = FALSE,
+      na.strings = character(),
+      strip.white = TRUE,
+      fill = FALSE
+    ),
+    error = function(e) NULL
+  )
+  if (is.null(table) || nrow(table) != nrow(samples)) return(invisible(FALSE))
+  sample_type_column <- names(table)[tolower(trimws(names(table))) == "sample type"]
+  if (length(sample_type_column) != 1) return(invisible(FALSE))
+  selected_types <- split_joined_values(project$metabolomics_sample_type)
+  normalized <- vapply(
+    table[[sample_type_column]],
+    normalize_metabolomics_sample_type,
+    character(1),
+    allowed_types = selected_types
+  )
+  if (any(!nzchar(normalized)) || any(!(normalized %in% selected_types))) return(invisible(FALSE))
+  dbWithTransaction(con, {
+    for (i in seq_len(nrow(samples))) {
+      dbExecute(
+        con,
+        "UPDATE project_samples SET sample_type = ? WHERE id = ?",
+        params = list(normalized[[i]], samples$id[[i]])
+      )
+    }
+  })
+  invisible(TRUE)
+}
+
 load_project_samples <- function(con, project_id) {
-  dbGetQuery(con, "
-    SELECT id, row_index, tube_id, condition, replicate, is_control, description
+  load_rows <- function() dbGetQuery(con, "
+    SELECT id, row_index, tube_id, condition, replicate, is_control, sample_type, description
     FROM project_samples
     WHERE project_id = ?
     ORDER BY row_index
   ", params = list(project_id))
+  samples <- load_rows()
+  if (isTRUE(backfill_project_sample_types(con, project_id, samples))) samples <- load_rows()
+  samples
 }
 
 load_project_files <- function(con, project_id) {
@@ -3890,7 +4053,11 @@ server <- function(input, output, session) {
 
   output$sample_table_validation_preview <- renderUI({
     if (is.null(input$sample_table_upload) || nrow(input$sample_table_upload) == 0) return(NULL)
-    result <- read_sample_table_upload(input$sample_table_upload, input$project_type)
+    result <- read_sample_table_upload(
+      input$sample_table_upload,
+      input$project_type,
+      selected_sample_types = input$metabolomics_sample_type
+    )
     if (length(result$errors) > 0) {
       return(div(
         class = "error-box",
@@ -3904,12 +4071,16 @@ server <- function(input, output, session) {
     )
   })
 
-  observeEvent(list(input$sample_table_upload, input$project_type), {
+  observeEvent(list(input$sample_table_upload, input$project_type, input$metabolomics_sample_type), {
     if (is.null(input$sample_table_upload) || nrow(input$sample_table_upload) == 0) {
       updateNumericInput(session, "num_samples", value = 0)
       return()
     }
-    result <- read_sample_table_upload(input$sample_table_upload, input$project_type)
+    result <- read_sample_table_upload(
+      input$sample_table_upload,
+      input$project_type,
+      selected_sample_types = input$metabolomics_sample_type
+    )
     row_count <- if (is.null(result$table)) 0L else nrow(result$table)
     updateNumericInput(session, "num_samples", value = row_count)
   }, ignoreInit = TRUE)
@@ -4005,7 +4176,8 @@ server <- function(input, output, session) {
     sample_table_result <- read_sample_table_upload(
       input$sample_table_upload,
       selected_type,
-      required = TRUE
+      required = TRUE,
+      selected_sample_types = if (identical(selected_type, "metabolomics")) input$metabolomics_sample_type else NULL
     )
     errors <- c(errors, sample_table_result$errors)
 
@@ -4108,7 +4280,8 @@ server <- function(input, output, session) {
     sample_table_result <- read_sample_table_upload(
       input$sample_table_upload,
       input$project_type,
-      required = TRUE
+      required = TRUE,
+      selected_sample_types = if (identical(input$project_type, "metabolomics")) input$metabolomics_sample_type else NULL
     )
     if (length(sample_table_result$errors) > 0) {
       showNotification(paste(sample_table_result$errors, collapse = "\n"), type = "error", duration = 12)
@@ -4257,7 +4430,8 @@ server <- function(input, output, session) {
       project_values,
       additional_cost = 0,
       technical_replicates = project_values$technical_replicates,
-      use_snapshot = FALSE
+      use_snapshot = FALSE,
+      samples = samples
     )
     project_values$project_type_unit_cost <- initial_costs$project_unit_cost
     project_values$sample_type_unit_cost <- initial_costs$sample_unit_cost
@@ -4300,6 +4474,7 @@ server <- function(input, output, session) {
           condition = samples$condition[i],
           replicate = samples$replicate[i],
           is_control = samples$is_control[i],
+          sample_type = samples$sample_type[i],
           description = samples$description[i]
         ))
       }
@@ -4683,7 +4858,8 @@ server <- function(input, output, session) {
       project,
       additional_cost = additional_value,
       technical_replicates = technical_count,
-      use_snapshot = TRUE
+      use_snapshot = TRUE,
+      samples = load_project_samples(con, project_id)
     )
     tagList(
       if (!is.null(additional_error)) div(class = "alert alert-danger", additional_error),
@@ -4724,10 +4900,27 @@ server <- function(input, output, session) {
     req(project_id)
     con <- ms_db_connect()
     on.exit(dbDisconnect(con), add = TRUE)
+    project <- load_project_detail(con, project_id)
     samples <- load_project_samples(con, project_id)
-    display <- samples[, c("id", "tube_id", "condition", "replicate", "is_control", "description"), drop = FALSE]
-    names(display) <- c("id", "Tube / ID", "Condition", "Replicate", "Control", "Description / Comments")
-    datatable(display, rownames = FALSE, selection = "none", editable = TRUE, options = list(pageLength = 25, scrollX = TRUE))
+    is_metabolomics <- nrow(project) > 0 && identical(scalar_text(project$project_type), "metabolomics")
+    columns <- c("id", "tube_id", "condition", "replicate", "is_control")
+    labels <- c("id", "Tube / ID", "Condition", "Replicate", "Control")
+    if (is_metabolomics) {
+      columns <- c(columns, "sample_type")
+      labels <- c(labels, "Sample Type")
+    }
+    columns <- c(columns, "description")
+    labels <- c(labels, "Description / Comments")
+    display <- samples[, columns, drop = FALSE]
+    names(display) <- labels
+    disabled_columns <- c(0, if (is_metabolomics) match("sample_type", columns) - 1L else integer())
+    datatable(
+      display,
+      rownames = FALSE,
+      selection = "none",
+      editable = list(target = "cell", disable = list(columns = disabled_columns)),
+      options = list(pageLength = 25, scrollX = TRUE)
+    )
   })
 
   observeEvent(input$edit_samples_table_cell_edit, {
@@ -4736,14 +4929,33 @@ server <- function(input, output, session) {
     req(project_id, info)
     con <- ms_db_connect()
     on.exit(dbDisconnect(con), add = TRUE)
+    project <- load_project_detail(con, project_id)
     samples <- load_project_samples(con, project_id)
     if (nrow(samples) < info$row) return()
     sample_id <- samples$id[info$row]
-    columns <- c("id", "tube_id", "condition", "replicate", "is_control", "description")
+    columns <- c("id", "tube_id", "condition", "replicate", "is_control")
+    if (nrow(project) > 0 && identical(scalar_text(project$project_type), "metabolomics")) {
+      columns <- c(columns, "sample_type")
+    }
+    columns <- c(columns, "description")
     column_name <- columns[info$col + 1]
     if (column_name == "id") return()
     value <- info$value
     if (column_name == "is_control") value <- as.integer(tolower(value) %in% c("1", "true", "yes", "y"))
+    if (column_name == "sample_type") {
+      if (nrow(project) > 0 && identical(scalar_text(project$project_type), "metabolomics")) {
+        selected_types <- split_joined_values(project$metabolomics_sample_type)
+        value <- normalize_metabolomics_sample_type(value, selected_types)
+        if (!nzchar(value) || !(value %in% selected_types)) {
+          showNotification(
+            paste0("Sample Type must be one of: ", paste(selected_types, collapse = ", "), "."),
+            type = "error",
+            duration = 10
+          )
+          return()
+        }
+      }
+    }
     dbExecute(con, paste0("UPDATE project_samples SET ", column_name, " = ? WHERE id = ?"), params = list(value, sample_id))
     touch_project(con, project_id)
   })
@@ -4978,7 +5190,8 @@ server <- function(input, output, session) {
         project_before,
         additional_cost = additional_for_cost,
         technical_replicates = technical_for_cost,
-        use_snapshot = TRUE
+        use_snapshot = TRUE,
+        samples = load_project_samples(con, project_id)
       )
       if (can_manage_project_costs()) {
         values$additional_cost <- parsed_additional$value
@@ -5046,7 +5259,12 @@ server <- function(input, output, session) {
           project_after,
           samples_after,
           load_project_files(con, project_id),
-          calculate_project_cost(con, project_after, use_snapshot = TRUE)
+          calculate_project_cost(
+            con,
+            project_after,
+            use_snapshot = TRUE,
+            samples = samples_after
+          )
         )
         res <- send_ms_cost_estimation_email(con, project_after, report_file)
         if (!isTRUE(res$success)) {
@@ -5092,7 +5310,8 @@ server <- function(input, output, session) {
       project,
       additional_cost = parsed_additional$value,
       technical_replicates = technical_for_cost,
-      use_snapshot = TRUE
+      use_snapshot = TRUE,
+      samples = load_project_samples(con, project_id)
     )
     cost_values <- list(
       technical_replicates = technical_for_cost,

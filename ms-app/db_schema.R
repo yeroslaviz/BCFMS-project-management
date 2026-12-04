@@ -790,6 +790,7 @@ ms_create_schema <- function(con) {
       condition TEXT,
       replicate TEXT,
       is_control INTEGER DEFAULT 0,
+      sample_type TEXT,
       description TEXT,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (project_id) REFERENCES projects (id) ON DELETE CASCADE
@@ -1178,6 +1179,7 @@ ms_migrate_schema <- function(con) {
   for (column_sql in project_columns) {
     ms_add_column_if_missing(con, "projects", column_sql)
   }
+  ms_add_column_if_missing(con, "project_samples", "sample_type TEXT")
 
   dbExecute(
     con,
