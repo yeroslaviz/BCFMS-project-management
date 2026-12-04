@@ -574,17 +574,7 @@ project_cost_breakdown_ui <- function(project, breakdown, additional_comment = "
   rows <- list(
     tags$tr(tags$th(if (is_intact) "Samples" else "Biological samples"), tags$td(breakdown$biological_samples))
   )
-  if (!is_intact) {
-    rows <- c(rows, list(tags$tr(
-      tags$th("Technical replicate multiplier"),
-      tags$td(breakdown$technical_replicates)
-    )))
-  }
   rows <- c(rows, list(
-    tags$tr(
-      tags$th("Billable analyses"),
-      tags$td(breakdown$billable_units)
-    ),
     tags$tr(
       tags$th(breakdown$project_label),
       tags$td(paste0(
@@ -1798,10 +1788,6 @@ write_project_report_pdf <- function(
   if (identical(document_type, "cost_estimate")) new_page()
   section("Cost breakdown")
   cost_row("Biological samples", "", as.character(cost_breakdown$biological_samples))
-  if (!identical(scalar_text(project$project_type), "intact_mass")) {
-    cost_row("Technical replicate multiplier", "", as.character(cost_breakdown$technical_replicates))
-  }
-  cost_row("Billable analyses", "", as.character(cost_breakdown$billable_units))
   cost_row(
     first_non_empty(cost_breakdown$project_label, "Project type"),
     paste(cost_breakdown$billable_units, "x", pdf_currency(cost_breakdown$project_unit_cost)),
