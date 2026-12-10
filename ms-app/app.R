@@ -1581,6 +1581,25 @@ write_project_report_pdf <- function(
     if (is.na(number) || !is.finite(number)) "EUR 0.00" else sprintf("EUR %.2f", number)
   }
 
+  footer_logo_paths <- c(
+    file.path("www", "bcf_footer_logo.png"),
+    file.path("ms-app", "www", "bcf_footer_logo.png")
+  )
+  footer_logo_paths <- footer_logo_paths[file.exists(footer_logo_paths)]
+  if (length(footer_logo_paths) == 0) {
+    stop("The BCF report footer logo could not be found.")
+  }
+  if (!requireNamespace("png", quietly = TRUE)) {
+    stop("The png package is required to render the BCF report footer logo.")
+  }
+  footer_logo <- tryCatch(
+    png::readPNG(footer_logo_paths[[1]]),
+    error = function(error) NULL
+  )
+  if (is.null(footer_logo)) {
+    stop("The BCF report footer logo could not be loaded.")
+  }
+
   grDevices::pdf(file, width = 8.27, height = 11.69, family = "Helvetica")
   on.exit(grDevices::dev.off(), add = TRUE)
 
@@ -1589,6 +1608,7 @@ write_project_report_pdf <- function(
   navy <- "#243746"
   text_color <- "#263238"
   muted <- "#607D8B"
+  footer_line <- "#CBD8DC"
   pale <- grDevices::adjustcolor(accent, alpha.f = 0.18)
 
   new_page <- function() {
@@ -1607,8 +1627,28 @@ write_project_report_pdf <- function(
       ),
       adj = c(0, 0.5), col = "#E8EEF2", cex = 0.82
     )
-    graphics::text(0.945, 0.035, paste("Page", page_number), adj = c(1, 0.5), col = muted, cex = 0.68)
-    graphics::text(0.055, 0.035, format(Sys.Date(), "%Y-%m-%d"), adj = c(0, 0.5), col = muted, cex = 0.68)
+    graphics::segments(0.055, 0.055, 0.945, 0.055, col = footer_line, lwd = 0.8)
+    graphics::text(
+      0.055, 0.035,
+      paste(
+        "MSCF request report",
+        paste("Page", page_number),
+        "https://mscf-vm.biochem.mpg.de/mscf-app",
+        sep = " | "
+      ),
+      adj = c(0, 0.5), col = muted, cex = 0.5
+    )
+    footer_logo_height <- 0.032
+    footer_logo_width <- footer_logo_height * (11.69 / 8.27) *
+      (dim(footer_logo)[[2]] / dim(footer_logo)[[1]])
+    graphics::rasterImage(
+      footer_logo,
+      0.945 - footer_logo_width,
+      0.035 - footer_logo_height / 2,
+      0.945,
+      0.035 + footer_logo_height / 2,
+      interpolate = TRUE
+    )
     y <<- 0.84
   }
 
