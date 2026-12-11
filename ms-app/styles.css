@@ -500,8 +500,8 @@ body {
 }
 
 .activity-history {
-  margin: 10px 0 20px;
-  padding: 18px 20px;
+  margin: 0 0 20px;
+  padding: 14px;
   border: 1px solid #dfe7eb;
   border-radius: 10px;
   background: #fff;
@@ -511,36 +511,45 @@ body {
 .activity-history h3 {
   margin: 0 0 4px;
   color: #2f4358;
-  font-size: 24px;
+  font-size: 21px;
   font-weight: 700;
 }
 
 .activity-history-intro {
-  margin: 0 0 16px;
+  margin: 0 0 12px;
   color: #60758a;
+  font-size: 13px;
 }
 
 .activity-history-table {
   width: 100%;
-  min-width: 700px;
+  min-width: 0;
+  table-layout: fixed;
   border-collapse: collapse;
   color: #30455b;
+  font-size: 12px;
 }
 
 .activity-history-table th {
-  padding: 10px 12px;
+  padding: 8px 6px;
   border-bottom: 2px solid #d7e0e5;
   color: #60777d;
-  font-size: 12px;
-  letter-spacing: 0.1em;
+  font-size: 11px;
+  letter-spacing: 0.07em;
   text-align: left;
 }
 
 .activity-history-table td {
-  padding: 10px 12px;
+  padding: 8px 6px;
   border-bottom: 1px solid #e6ecef;
   vertical-align: middle;
+  overflow-wrap: anywhere;
 }
+
+.activity-history-table th:nth-child(1) { width: 25%; }
+.activity-history-table th:nth-child(2) { width: 23%; }
+.activity-history-table th:nth-child(3) { width: 34%; }
+.activity-history-table th:nth-child(4) { width: 18%; }
 
 .activity-history-table tbody tr:nth-child(odd) {
   background: #f7f9fa;
@@ -551,7 +560,7 @@ body {
 }
 
 .activity-when {
-  white-space: nowrap;
+  white-space: normal;
   font-variant-numeric: tabular-nums;
 }
 
@@ -564,6 +573,19 @@ body {
   display: inline-block;
   margin: 0 8px;
   color: #6b7f90;
+}
+
+.activity-history-table .status-badge {
+  max-width: 100%;
+  padding: 3px 7px;
+  white-space: normal;
+  line-height: 1.2;
+}
+
+@media (max-width: 767px) {
+  .project-edit-summary-right {
+    margin-top: 12px;
+  }
 }
 
 .admin-form-row {
