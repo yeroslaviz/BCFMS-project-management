@@ -843,6 +843,40 @@ ms_create_schema <- function(con) {
   dbExecute(
     con,
     "
+    CREATE TABLE IF NOT EXISTS project_technicians (
+      project_id INTEGER NOT NULL,
+      user_id INTEGER NOT NULL,
+      assigned_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      assigned_by TEXT,
+      PRIMARY KEY (project_id, user_id),
+      FOREIGN KEY (project_id) REFERENCES projects (id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users (id)
+    )
+  "
+  )
+
+  dbExecute(
+    con,
+    "
+    CREATE TABLE IF NOT EXISTS project_activity_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL,
+      event_type TEXT NOT NULL,
+      event_label TEXT NOT NULL,
+      details TEXT,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      created_by TEXT,
+      FOREIGN KEY (project_id) REFERENCES projects (id) ON DELETE CASCADE
+    )
+  "
+  )
+
+  dbExecute(con, "CREATE INDEX IF NOT EXISTS idx_project_technicians_project_id ON project_technicians (project_id, user_id)")
+  dbExecute(con, "CREATE INDEX IF NOT EXISTS idx_project_activity_history_project_id ON project_activity_history (project_id, created_at, id)")
+
+  dbExecute(
+    con,
+    "
     CREATE TABLE IF NOT EXISTS email_templates (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       template_name TEXT UNIQUE NOT NULL,
@@ -1180,6 +1214,36 @@ ms_migrate_schema <- function(con) {
     ms_add_column_if_missing(con, "projects", column_sql)
   }
   ms_add_column_if_missing(con, "project_samples", "sample_type TEXT")
+
+  dbExecute(
+    con,
+    "
+    INSERT OR IGNORE INTO project_technicians (project_id, user_id, assigned_at, assigned_by)
+    SELECT id, technician_user_id, COALESCE(updated_at, created_at, CURRENT_TIMESTAMP), 'migration'
+    FROM projects
+    WHERE technician_user_id IS NOT NULL
+  "
+  )
+
+  dbExecute(
+    con,
+    "
+    INSERT INTO project_activity_history
+      (project_id, event_type, event_label, details, created_at, created_by)
+    SELECT pt.project_id, 'technician_assigned', 'Technician assigned',
+           COALESCE(NULLIF(u.full_name, ''), u.username), pt.assigned_at, pt.assigned_by
+    FROM project_technicians pt
+    JOIN users u ON u.id = pt.user_id
+    WHERE pt.assigned_by = 'migration'
+      AND NOT EXISTS (
+        SELECT 1
+        FROM project_activity_history ah
+        WHERE ah.project_id = pt.project_id
+          AND ah.event_type = 'technician_assigned'
+          AND ah.details = COALESCE(NULLIF(u.full_name, ''), u.username)
+      )
+  "
+  )
 
   dbExecute(
     con,

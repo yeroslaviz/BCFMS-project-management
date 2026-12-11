@@ -1143,6 +1143,30 @@ load_staff_choices <- function(con, include_blank = TRUE) {
   choices
 }
 
+load_project_technicians <- function(con, project_id) {
+  dbGetQuery(con, "
+    SELECT pt.user_id, COALESCE(NULLIF(u.full_name, ''), u.username) AS display_name,
+           pt.assigned_at, pt.assigned_by
+    FROM project_technicians pt
+    JOIN users u ON u.id = pt.user_id
+    WHERE pt.project_id = ?
+    ORDER BY lower(COALESCE(NULLIF(u.full_name, ''), u.username)), pt.user_id
+  ", params = list(project_id))
+}
+
+project_technician_names_sql <- "
+  COALESCE((
+    SELECT group_concat(technician_name, ', ')
+    FROM (
+      SELECT COALESCE(NULLIF(u.full_name, ''), u.username) AS technician_name
+      FROM project_technicians assigned
+      JOIN users u ON u.id = assigned.user_id
+      WHERE assigned.project_id = p.id
+      ORDER BY lower(COALESCE(NULLIF(u.full_name, ''), u.username)), u.id
+    )
+  ), '')
+"
+
 parse_ldap_uris <- function(uri_string) {
   uri_string <- trim_scalar(uri_string)
   if (!nzchar(uri_string)) return(character())
@@ -2810,6 +2834,46 @@ load_project_status_history <- function(con, project_id) {
   ", params = list(project_id))
 }
 
+load_project_activity_history <- function(con, project_id) {
+  status_rows <- load_project_status_history(con, project_id)
+  status_events <- data.frame(
+    when = character(), event = character(), details = character(), by = character(),
+    event_type = character(), status = character(), previous_status = character(), sort_id = numeric(),
+    stringsAsFactors = FALSE
+  )
+  if (nrow(status_rows) > 0) {
+    previous_status <- c("", head(as.character(status_rows$status), -1L))
+    status_events <- data.frame(
+      when = as.character(status_rows$changed_at),
+      event = ifelse(seq_len(nrow(status_rows)) == 1L, as.character(status_rows$status), "Status changed"),
+      details = ifelse(
+        seq_len(nrow(status_rows)) == 1L,
+        "Request created",
+        paste(previous_status, "\u2192", as.character(status_rows$status))
+      ),
+      by = as.character(status_rows$changed_by %||% ""),
+      event_type = "status",
+      status = as.character(status_rows$status),
+      previous_status = previous_status,
+      sort_id = as.numeric(status_rows$id),
+      stringsAsFactors = FALSE
+    )
+  }
+
+  activity_rows <- dbGetQuery(con, "
+    SELECT created_at AS `when`, event_label AS event, details,
+           COALESCE(created_by, '') AS `by`, event_type, '' AS status,
+           '' AS previous_status,
+           id + 1000000000 AS sort_id
+    FROM project_activity_history
+    WHERE project_id = ?
+  ", params = list(project_id))
+
+  combined <- rbind(status_events, activity_rows)
+  if (nrow(combined) == 0) return(combined)
+  combined[order(combined$when, combined$sort_id), , drop = FALSE]
+}
+
 backfill_project_sample_types <- function(con, project_id, samples) {
   if (nrow(samples) == 0 || any(nzchar(trimws(as.character(samples$sample_type))))) return(invisible(FALSE))
   project <- dbGetQuery(
@@ -3436,7 +3500,7 @@ server <- function(input, output, session) {
     on.exit(dbDisconnect(con), add = TRUE)
 
     if (can_edit_all_projects()) {
-      projects <- dbGetQuery(con, "
+      projects <- dbGetQuery(con, paste0("
         SELECT p.id, p.project_code, p.project_name, pt.name AS project_type,
                p.responsible_user, p.submitter_name, p.submitter_email,
                p.column_type, p.column_type_other, p.ms_machine, p.ms_machine_other,
@@ -3470,7 +3534,7 @@ server <- function(input, output, session) {
                COALESCE(NULLIF(owner.full_name, ''), NULLIF(p.submitter_name, ''), '') AS customer_full_name,
                COALESCE(NULLIF(p.responsible_user, ''), NULLIF(owner.username, ''), '') AS customer_username,
                COALESCE(p.last_status_update_at, p.created_at) AS last_status_update_at,
-               COALESCE(t.full_name, t.username, '') AS technician,
+               ", project_technician_names_sql, " AS technician,
                trim(
                  COALESCE(bh.name, '') || ' ' ||
                  COALESCE(bh.surname, '') ||
@@ -3485,11 +3549,10 @@ server <- function(input, output, session) {
         LEFT JOIN project_types pt ON p.project_type = pt.slug
         LEFT JOIN budget_holders bh ON p.budget_id = bh.id
         LEFT JOIN users owner ON p.user_id = owner.id
-        LEFT JOIN users t ON p.technician_user_id = t.id
         ORDER BY p.created_at DESC, p.id DESC
-      ")
+      "))
     } else {
-      projects <- dbGetQuery(con, "
+      projects <- dbGetQuery(con, paste0("
         SELECT p.id, p.project_code, p.project_name, pt.name AS project_type,
                p.responsible_user, p.submitter_name, p.submitter_email,
                COALESCE(
@@ -3522,7 +3585,7 @@ server <- function(input, output, session) {
                COALESCE(NULLIF(owner.full_name, ''), NULLIF(p.submitter_name, ''), '') AS customer_full_name,
                COALESCE(NULLIF(p.responsible_user, ''), NULLIF(owner.username, ''), '') AS customer_username,
                COALESCE(p.last_status_update_at, p.created_at) AS last_status_update_at,
-               COALESCE(t.full_name, t.username, '') AS technician,
+               ", project_technician_names_sql, " AS technician,
                trim(
                  COALESCE(bh.name, '') || ' ' ||
                  COALESCE(bh.surname, '') ||
@@ -3537,10 +3600,9 @@ server <- function(input, output, session) {
         LEFT JOIN project_types pt ON p.project_type = pt.slug
         LEFT JOIN budget_holders bh ON p.budget_id = bh.id
         LEFT JOIN users owner ON p.user_id = owner.id
-        LEFT JOIN users t ON p.technician_user_id = t.id
         WHERE p.user_id = ? OR lower(p.responsible_user) = lower(?)
         ORDER BY p.created_at DESC, p.id DESC
-      ", params = list(user$user_id, user$username))
+      "), params = list(user$user_id, user$username))
     }
     projects$customer <- customer_labels(
       projects$customer_full_name,
@@ -4620,7 +4682,8 @@ server <- function(input, output, session) {
     on.exit(dbDisconnect(con), add = TRUE)
     project <- load_project_detail(con, row$id[[1]])
     if (nrow(project) == 0) return()
-    staff_choices <- load_staff_choices(con)
+    staff_choices <- load_staff_choices(con, include_blank = FALSE)
+    assigned_technicians <- load_project_technicians(con, project$id[[1]])
     column_type_choices <- choice_values_with_current(con, "column_type", project$column_type)
     ms_machine_choices <- choice_values_with_current(con, "ms_machine", project$ms_machine)
     actual_data_acquisition <- first_non_empty(
@@ -4660,29 +4723,29 @@ server <- function(input, output, session) {
         tabPanel(
           "Project",
           warning_banner(compact = TRUE),
-          if (identical(scalar_text(project$project_type), "intact_mass")) {
-            fluidRow(
-              column(9, textInput("edit_project_name", "Sample/project name", value = project$project_name)),
-              column(3, uiOutput("edit_status_badge"))
-            )
-          } else {
-            fluidRow(
-              column(4, textInput("edit_project_name", "Sample/project name", value = project$project_name)),
-              column(2, readonly_numeric_input("edit_num_samples", "Biological Samples", value = project$num_samples, min = 0, step = 1)),
-              column(3, numericInput("edit_technical_replicates", "Technical replicates", value = project$technical_replicates %||% 0, min = 0, step = 1)),
-              column(3, uiOutput("edit_status_badge"))
-            )
-          },
-          uiOutput("edit_status_history"),
           fluidRow(
-            column(6, textInput("edit_responsible_user", "Responsible user", value = project$responsible_user)),
-            column(6, textInput("edit_submitter_email", "Submitter email", value = project$submitter_email))
+            column(
+              6,
+              textInput("edit_project_name", "Sample/project name", value = project$project_name),
+              textInput("edit_responsible_user", "Responsible user", value = project$responsible_user),
+              textInput("edit_submitter_email", "Submitter email", value = project$submitter_email)
+            ),
+            if (!identical(scalar_text(project$project_type), "intact_mass")) column(
+              6,
+              fluidRow(
+                column(6, readonly_numeric_input("edit_num_samples", "Biological Samples", value = project$num_samples, min = 0, step = 1)),
+                column(6, numericInput("edit_technical_replicates", "Technical replicates", value = project$technical_replicates %||% 0, min = 0, step = 1))
+              )
+            )
           ),
-          if (can_edit_all_projects()) selectInput(
-            "edit_technician_user_id",
-            "Technician",
+          uiOutput("edit_status_history"),
+          if (can_edit_all_projects()) selectizeInput(
+            "edit_technician_user_ids",
+            "Assigned technicians",
             choices = staff_choices,
-            selected = scalar_text(project$technician_user_id)
+            selected = as.character(assigned_technicians$user_id),
+            multiple = TRUE,
+            options = list(placeholder = "Select one or more technicians")
           ),
           if (can_edit_all_projects()) textAreaInput(
             "edit_data_release_note",
@@ -4802,21 +4865,6 @@ server <- function(input, output, session) {
     ))
   })
 
-  output$edit_status_badge <- renderUI({
-    project_status_refresh()
-    project_id <- editing_project_id()
-    req(project_id)
-    con <- ms_db_connect()
-    on.exit(dbDisconnect(con), add = TRUE)
-    project <- load_project_detail(con, project_id)
-    if (nrow(project) == 0) return(NULL)
-    div(
-      class = "status-preview",
-      "Current status",
-      status_with_date(project$status, project$last_status_update_at)
-    )
-  })
-
   output$edit_type_specific_details <- renderUI({
     project_id <- editing_project_id()
     req(project_id)
@@ -4901,25 +4949,33 @@ server <- function(input, output, session) {
     req(project_id)
     con <- ms_db_connect()
     on.exit(dbDisconnect(con), add = TRUE)
-    history <- load_project_status_history(con, project_id)
-
-    previous <- if (nrow(history) > 1) {
-      history[seq_len(nrow(history) - 1L), , drop = FALSE]
-    } else {
-      history[0, , drop = FALSE]
-    }
-
-    if (nrow(previous) == 0) return(NULL)
+    history <- load_project_activity_history(con, project_id)
+    if (nrow(history) == 0) return(NULL)
 
     div(
-      class = "status-history",
-      lapply(seq_len(nrow(previous)), function(i) {
-        status_with_date(
-          previous$status[[i]],
-          previous$changed_at[[i]],
-          class = "status-date status-history-row"
-        )
-      })
+      class = "activity-history",
+      h3("Activity history"),
+      p(class = "activity-history-intro", "Status changes and technician assignments in chronological order."),
+      tags$table(
+        class = "activity-history-table",
+        tags$thead(tags$tr(
+          tags$th("WHEN"), tags$th("EVENT"), tags$th("DETAILS"), tags$th("BY")
+        )),
+        tags$tbody(lapply(seq_len(nrow(history)), function(i) {
+          is_status <- identical(history$event_type[[i]], "status")
+          is_status_change <- is_status && identical(history$event[[i]], "Status changed")
+          tags$tr(
+            tags$td(class = "activity-when", scalar_text(history$when[[i]])),
+            tags$td(if (is_status && !is_status_change) status_badge(history$status[[i]]) else span(class = "activity-event", history$event[[i]])),
+            tags$td(if (is_status_change) tagList(
+              span(history$previous_status[[i]]),
+              span(class = "activity-arrow", "\u2192"),
+              status_badge(history$status[[i]])
+            ) else scalar_text(history$details[[i]])),
+            tags$td(scalar_text(history$by[[i]]))
+          )
+        }))
+      )
     )
   })
 
@@ -5148,6 +5204,21 @@ server <- function(input, output, session) {
       return()
     }
 
+    current_technicians <- load_project_technicians(con, project_id)
+    selected_technician_ids <- if (can_edit_all_projects()) {
+      unique(stats::na.omit(suppressWarnings(as.integer(input$edit_technician_user_ids %||% character()))))
+    } else {
+      as.integer(current_technicians$user_id)
+    }
+    added_technician_ids <- setdiff(selected_technician_ids, as.integer(current_technicians$user_id))
+    removed_technician_ids <- setdiff(as.integer(current_technicians$user_id), selected_technician_ids)
+    technician_assignments_changed <- length(added_technician_ids) > 0 || length(removed_technician_ids) > 0
+    all_users <- dbGetQuery(con, "SELECT id, COALESCE(NULLIF(full_name, ''), username) AS display_name FROM users")
+    technician_name <- function(user_id) {
+      matched <- all_users$display_name[all_users$id == user_id]
+      if (length(matched) == 0) paste("User", user_id) else scalar_text(matched[[1]])
+    }
+
     values <- list(
       project_name = trim_scalar(input$edit_project_name),
       responsible_user = trim_scalar(input$edit_responsible_user),
@@ -5200,8 +5271,9 @@ server <- function(input, output, session) {
         status_changed_at <- format(Sys.time(), "%Y-%m-%d %H:%M:%S")
         values$last_status_update_at <- status_changed_at
       }
-      technician_id <- suppressWarnings(as.integer(input$edit_technician_user_id))
-      values$technician_user_id <- if (is.na(technician_id)) NA_integer_ else technician_id
+      # Keep the legacy column synchronized with the first assignment while the
+      # many-to-many project_technicians table is the authoritative source.
+      values$technician_user_id <- if (length(selected_technician_ids) == 0) NA_integer_ else selected_technician_ids[[1]]
       technical_for_cost <- if (is_intact_project) {
         project_before$technical_replicates[[1]] %||% 0L
       } else {
@@ -5245,6 +5317,39 @@ server <- function(input, output, session) {
           changed_at = status_changed_at,
           changed_by = user$username
         ))
+      }
+      if (technician_assignments_changed) {
+        assignment_time <- format(Sys.time(), "%Y-%m-%d %H:%M:%S")
+        for (technician_id in removed_technician_ids) {
+          dbExecute(
+            con,
+            "DELETE FROM project_technicians WHERE project_id = ? AND user_id = ?",
+            params = list(project_id, technician_id)
+          )
+          insert_record(con, "project_activity_history", list(
+            project_id = project_id,
+            event_type = "technician_removed",
+            event_label = "Technician removed",
+            details = technician_name(technician_id),
+            created_at = assignment_time,
+            created_by = user$username
+          ))
+        }
+        for (technician_id in added_technician_ids) {
+          dbExecute(
+            con,
+            "INSERT OR IGNORE INTO project_technicians (project_id, user_id, assigned_at, assigned_by) VALUES (?, ?, ?, ?)",
+            params = list(project_id, technician_id, assignment_time, user$username)
+          )
+          insert_record(con, "project_activity_history", list(
+            project_id = project_id,
+            event_type = "technician_assigned",
+            event_label = "Technician assigned",
+            details = technician_name(technician_id),
+            created_at = assignment_time,
+            created_by = user$username
+          ))
+        }
       }
       dbCommit(con)
       TRUE
@@ -5789,7 +5894,8 @@ server <- function(input, output, session) {
     required_tables <- c(
       "users", "budget_holders", "project_types", "reference_organisms",
       "controlled_options", "option_costs", "landing_text_blocks", "projects", "project_samples", "project_files",
-      "project_status_history", "email_templates", "email_logs", "project_documents", "backup_logs",
+      "project_status_history", "project_technicians", "project_activity_history",
+      "email_templates", "email_logs", "project_documents", "backup_logs",
       "mail_delivery_queue"
     )
     missing_tables <- setdiff(required_tables, dbListTables(con))
@@ -5918,7 +6024,7 @@ server <- function(input, output, session) {
       showNotification("You cannot delete the currently logged-in user.", type = "error")
       return()
     }
-    references <- dbGetQuery(con, "SELECT (SELECT COUNT(*) FROM projects WHERE user_id = ?) AS submitted_projects, (SELECT COUNT(*) FROM projects WHERE technician_user_id = ?) AS technician_projects", params = list(target_id, target_id))
+    references <- dbGetQuery(con, "SELECT (SELECT COUNT(*) FROM projects WHERE user_id = ?) AS submitted_projects, (SELECT COUNT(*) FROM project_technicians WHERE user_id = ?) AS technician_projects", params = list(target_id, target_id))
     admin_delete_user_id(target_id)
     showModal(modalDialog(
       title = paste("Delete user", target_username, "?"),
@@ -5948,7 +6054,7 @@ server <- function(input, output, session) {
       # projects.user_id is non-nullable in existing SQLite databases. Move
       # references to a tombstone account while preserving the immutable
       # submitter/responsible-user text stored on each project.
-      references <- dbGetQuery(con, "SELECT (SELECT COUNT(*) FROM projects WHERE user_id = ?) AS submitted_projects, (SELECT COUNT(*) FROM projects WHERE technician_user_id = ?) AS technician_projects", params = list(target_id, target_id))
+      references <- dbGetQuery(con, "SELECT (SELECT COUNT(*) FROM projects WHERE user_id = ?) AS submitted_projects, (SELECT COUNT(*) FROM project_technicians WHERE user_id = ?) AS technician_projects", params = list(target_id, target_id))
       if (sum(as.integer(references[1, ])) > 0) {
         tombstone_username <- paste0("__deleted_user_", target_id, "_", as.integer(Sys.time()))
         tombstone_id <- insert_record(con, "users", list(
@@ -5962,6 +6068,7 @@ server <- function(input, output, session) {
         ))
         dbExecute(con, "UPDATE projects SET user_id = ? WHERE user_id = ?", params = list(tombstone_id, target_id))
         dbExecute(con, "UPDATE projects SET technician_user_id = ? WHERE technician_user_id = ?", params = list(tombstone_id, target_id))
+        dbExecute(con, "DELETE FROM project_technicians WHERE user_id = ?", params = list(target_id))
       }
       result <- dbExecute(con, "DELETE FROM users WHERE id = ?", params = list(target_id))
       dbCommit(con)
