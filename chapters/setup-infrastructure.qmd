@@ -24,7 +24,7 @@ bash scripts/check_requirements.sh --install
 bash scripts/check_requirements.sh --install-r
 ```
 
-The VM package check includes `Shiny, shinyjs, DBI, RSQLite, digest, DT, png, rJava`, and `mailR`. The app still starts if `DT` or `mailR` is absent, but the VM should install all listed packages so searchable tables, PDF report branding, and email behave like production.
+The VM package check includes `Shiny, shinyjs, DBI, RSQLite, digest, DT, readxl, png, rJava`, and `mailR`. The app still starts if `DT` or `mailR` is absent, but the VM should install all listed packages so Excel sample-sheet imports, searchable tables, PDF report branding, and email behave like production.
 
 ## Install Shiny Server
 

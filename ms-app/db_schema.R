@@ -88,11 +88,12 @@ ms_controlled_options <- list(
     "Protein Coverage / PTM",
     "Interaction Proteomics",
     "Total Proteome",
-    "PTMomics (global, enrichment)",
-    "Crosslinking"
+    "PTMomics (global; enrichment)",
+    "Crosslinking",
+    "Crosslinking (enrichment)"
   ),
   proteomics_sample_type = c(
-    "In-solution",
+    "In Solution",
     "Gel Band /Gel Lane",
     "On-beads",
     "Cell Pellet",
@@ -101,7 +102,7 @@ ms_controlled_options <- list(
     "Tissue",
     "ready-to-load (digested)",
     "ready-to-load (digested+desalted)",
-    "Enrichement (PTM)"
+    "Enrichment (PTM)"
   ),
   proteomics_acquisition_mode = c(
     "DDA (Data-Dependent)",
@@ -138,7 +139,7 @@ ms_controlled_options <- list(
   metabolomics_acquisition_mode = c("DDA", "Targeted"),
   metabolomics_analysis_type = c("Metabolomics", "Lipidomics"),
   metabolomics_sample_type = c(
-    "Cell Pellet", "Supernatant", "Protein Pellet", "Blood", "Serum", "CSF"
+    "Cell Pellet", "Supernatant", "Protein Pellet", "Blood", "Serum", "CSF", "Tissue"
   ),
   concentration_determination = c("Yes", "No", "Not applicable"),
   concentration_method = c(
@@ -211,11 +212,12 @@ ms_default_option_costs <- list(
     "Protein Coverage / PTM" = 25,
     "Interaction Proteomics" = 25,
     "Total Proteome" = 40,
-    "PTMomics (global, enrichment)" = 40,
-    "Crosslinking" = 25
+    "PTMomics (global; enrichment)" = 40,
+    "Crosslinking" = 25,
+    "Crosslinking (enrichment)" = 25
   ),
   proteomics_sample_type = c(
-    "In-solution" = 10,
+    "In Solution" = 10,
     "Gel Band /Gel Lane" = 10,
     "On-beads" = 10,
     "Cell Pellet" = 10,
@@ -224,7 +226,7 @@ ms_default_option_costs <- list(
     "Tissue" = 10,
     "ready-to-load (digested)" = 0,
     "ready-to-load (digested+desalted)" = 0,
-    "Enrichement (PTM)" = 70
+    "Enrichment (PTM)" = 70
   ),
   metabolomics_analysis_type = c(
     "Metabolomics" = 20,
@@ -236,7 +238,8 @@ ms_default_option_costs <- list(
     "Protein Pellet" = 5,
     "Blood" = 1,
     "Serum" = 1,
-    "CSF" = 1
+    "CSF" = 1,
+    "Tissue" = 1
   ),
   intact_project_type = c(
     "Protein (QC)" = 2,
@@ -790,7 +793,10 @@ ms_create_schema <- function(con) {
       condition TEXT,
       replicate TEXT,
       is_control INTEGER DEFAULT 0,
+      project_type TEXT,
       sample_type TEXT,
+      project_type_unit_cost REAL,
+      sample_type_unit_cost REAL,
       description TEXT,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (project_id) REFERENCES projects (id) ON DELETE CASCADE
@@ -1043,6 +1049,113 @@ ms_migrate_schema <- function(con) {
           params = list(group_name)
         )
       }
+      option_renames <- list(
+        c("proteomics_project_type", "PTMomics (global, enrichment)", "PTMomics (global; enrichment)"),
+        c("proteomics_sample_type", "In-solution", "In Solution"),
+        c("proteomics_sample_type", "Enrichement (PTM)", "Enrichment (PTM)")
+      )
+      for (rename in option_renames) {
+        dbExecute(
+          con,
+          "
+          UPDATE controlled_options
+          SET value = ?
+          WHERE option_group = ? AND value = ?
+            AND NOT EXISTS (
+              SELECT 1 FROM controlled_options existing
+              WHERE existing.option_group = ? AND existing.value = ?
+            )
+          ",
+          params = list(rename[[3]], rename[[1]], rename[[2]], rename[[1]], rename[[3]])
+        )
+        dbExecute(
+          con,
+          "
+          UPDATE option_costs
+          SET cost = (
+                SELECT old_cost.cost
+                FROM controlled_options old_option
+                JOIN option_costs old_cost ON old_cost.controlled_option_id = old_option.id
+                WHERE old_option.option_group = ? AND old_option.value = ?
+              ),
+              is_custom = 1,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE controlled_option_id = (
+                  SELECT id FROM controlled_options
+                  WHERE option_group = ? AND value = ?
+                )
+            AND EXISTS (
+              SELECT 1
+              FROM controlled_options old_option
+              JOIN option_costs old_cost ON old_cost.controlled_option_id = old_option.id
+              WHERE old_option.option_group = ? AND old_option.value = ?
+                AND COALESCE(old_cost.is_custom, 0) = 1
+            )
+          ",
+          params = list(
+            rename[[1]], rename[[2]],
+            rename[[1]], rename[[3]],
+            rename[[1]], rename[[2]]
+          )
+        )
+        dbExecute(
+          con,
+          "UPDATE controlled_options SET is_active = 0 WHERE option_group = ? AND value = ?",
+          params = list(rename[[1]], rename[[2]])
+        )
+      }
+      new_priced_options <- data.frame(
+        option_group = c("proteomics_project_type", "metabolomics_sample_type"),
+        value = c("Crosslinking (enrichment)", "Tissue"),
+        cost = c(25, 1),
+        stringsAsFactors = FALSE
+      )
+      for (i in seq_len(nrow(new_priced_options))) {
+        dbExecute(
+          con,
+          "
+          INSERT OR IGNORE INTO controlled_options (option_group, value, display_order)
+          SELECT ?, ?, COALESCE(MAX(display_order), 0) + 1
+          FROM controlled_options
+          WHERE option_group = ?
+          ",
+          params = list(
+            new_priced_options$option_group[[i]],
+            new_priced_options$value[[i]],
+            new_priced_options$option_group[[i]]
+          )
+        )
+        dbExecute(
+          con,
+          "
+          INSERT OR IGNORE INTO option_costs (controlled_option_id, cost)
+          SELECT id, ? FROM controlled_options
+          WHERE option_group = ? AND value = ?
+          ",
+          params = list(
+            new_priced_options$cost[[i]],
+            new_priced_options$option_group[[i]],
+            new_priced_options$value[[i]]
+          )
+        )
+        dbExecute(
+          con,
+          "
+          UPDATE option_costs
+          SET cost = ?, updated_at = CURRENT_TIMESTAMP
+          WHERE COALESCE(is_custom, 0) = 0
+            AND controlled_option_id = (
+              SELECT id FROM controlled_options
+              WHERE option_group = ? AND value = ?
+            )
+          ",
+          params = list(
+            new_priced_options$cost[[i]],
+            new_priced_options$option_group[[i]],
+            new_priced_options$value[[i]]
+          )
+        )
+      }
       for (option_value in c("Blood", "Serum", "CSF")) {
         dbExecute(
           con,
@@ -1213,7 +1326,10 @@ ms_migrate_schema <- function(con) {
   for (column_sql in project_columns) {
     ms_add_column_if_missing(con, "projects", column_sql)
   }
+  ms_add_column_if_missing(con, "project_samples", "project_type TEXT")
   ms_add_column_if_missing(con, "project_samples", "sample_type TEXT")
+  ms_add_column_if_missing(con, "project_samples", "project_type_unit_cost REAL")
+  ms_add_column_if_missing(con, "project_samples", "sample_type_unit_cost REAL")
 
   dbExecute(
     con,
@@ -1260,6 +1376,39 @@ ms_migrate_schema <- function(con) {
     SET metabolomics_sample_type = 'Supernatant'
     WHERE metabolomics_sample_type = 'Supernatent'
   "
+  )
+  dbExecute(
+    con,
+    "
+    UPDATE projects
+    SET proteomics_project_type = replace(
+          proteomics_project_type,
+          'PTMomics (global, enrichment)',
+          'PTMomics (global; enrichment)'
+        ),
+        proteomics_sample_type = replace(
+          replace(proteomics_sample_type, 'Enrichement (PTM)', 'Enrichment (PTM)'),
+          'In-solution',
+          'In Solution'
+        )
+    WHERE project_type = 'proteomics'
+    "
+  )
+  dbExecute(
+    con,
+    "
+    UPDATE project_samples
+    SET project_type = replace(
+          project_type,
+          'PTMomics (global, enrichment)',
+          'PTMomics (global; enrichment)'
+        ),
+        sample_type = replace(
+          replace(sample_type, 'Enrichement (PTM)', 'Enrichment (PTM)'),
+          'In-solution',
+          'In Solution'
+        )
+    "
   )
 
   if (isTRUE(migrate_metabolomics_semantics)) {
@@ -1750,6 +1899,7 @@ ms_backfill_project_costs <- function(con) {
         ELSE 1
       END *
       (COALESCE(project_type_unit_cost, 0) + COALESCE(sample_type_unit_cost, 0))
+    WHERE base_cost IS NULL
   "
   )
 
@@ -1758,6 +1908,7 @@ ms_backfill_project_costs <- function(con) {
     "
     UPDATE projects
     SET total_cost = COALESCE(base_cost, 0) + COALESCE(additional_cost, 0)
+    WHERE total_cost IS NULL
   "
   )
 

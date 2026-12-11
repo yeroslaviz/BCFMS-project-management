@@ -1,1 +1,0 @@
-Tube ID	Sample Name	Concentration [mg/mL]	Expected mass [Da]	Sequence (optional)	Volume [uL] (optional)

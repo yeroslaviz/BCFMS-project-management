@@ -51,6 +51,7 @@ r_packages=(
   RSQLite
   digest
   DT
+  readxl
   png
   rJava
   mailR

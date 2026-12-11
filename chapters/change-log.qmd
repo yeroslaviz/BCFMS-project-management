@@ -10,6 +10,7 @@ execute:
 
 ### Contents
 
+- [Changes on 11.12.2026](#changes-on-11.12.2026)
 - [Changes on 13.11.2026](#changes-on-13.11.2026)
 - [Changes on 04.11.2026](#changes-on-04.11.2026)
 - [Changes on 20.08.2026](#changes-on-20.08.2026)
@@ -24,6 +25,13 @@ execute:
 - [Changes on 18.06.2026](#changes-on-18.06.2026)
 - [Changes on 17.06.2026](#changes-on-17.06.2026)
 - [Changes on 16.06.2026](#changes-on-16.06.2026)
+
+## Changes on 11.12.2026
+
+1. Replaced the Intact, Proteomics, and Metabolomics sample-overview downloads with the new `.xlsx` workbooks and restricted sample-sheet uploads to `.xlsx`.
+2. Imported only the first worksheet, validated all mandatory columns, calculated biological-sample and replicate counts automatically, and retained normalized TXT-only storage in project folders.
+3. Added exact unique-value matching between sample-sheet and submission-form Project Type / Sample Type selections, with explicit mismatch messages.
+4. Grouped project costs by each unique Project Type and Sample Type pairing and listed the grouped sample counts in the cost preview, email, and cost-estimation report.
 
 ## Changes on 13.11.2026
 

@@ -334,12 +334,52 @@ safe_file_ext <- function(path) {
 }
 
 sample_template_files <- c(
-  intact_mass = "intact_template.txt",
-  proteomics = "proteomics_template.txt",
-  metabolomics = "metabolomics_template.txt"
+  intact_mass = "intact_template.xlsx",
+  proteomics = "proteomics_template.xlsx",
+  metabolomics = "metabolomics_template.xlsx"
 )
 
-sample_table_required_columns <- c("Tube_ID", "Condition", "Replicate", "Control?", "Concentration", "Unit", "Description", "Comments")
+sample_table_schemas <- list(
+  intact_mass = list(
+    header_row = 2L,
+    data_start_row = 4L,
+    headers = c("Tube ID", "Sample Name", "Concentration", "Expected mass", "Sequence", "Volume"),
+    required_count = 4L
+  ),
+  proteomics = list(
+    header_row = 2L,
+    data_start_row = 4L,
+    headers = c(
+      "Sample Number", "Sample Name", "Condition", "Replicate", "Project Type", "Sample Type",
+      "Concentration", "Concentration Unit", "Sample amount", "Sample amount Unit", "Comments"
+    ),
+    required_count = 6L,
+    project_types = c(
+      "Protein ID", "Protein Coverage / PTM", "Interaction Proteomics", "Total Proteome",
+      "PTMomics (global; enrichment)", "Crosslinking", "Crosslinking (enrichment)"
+    ),
+    sample_types = c(
+      "In Solution", "Gel Band /Gel Lane", "On-beads", "Cell Pellet", "Protein Pellet",
+      "Supernatant", "Tissue", "ready-to-load (digested)",
+      "ready-to-load (digested+desalted)", "Enrichment (PTM)"
+    )
+  ),
+  metabolomics = list(
+    header_row = 2L,
+    data_start_row = 3L,
+    headers = c(
+      "Sample Number", "Sample Name", "Condition", "Replicate", "Sample Type",
+      "Sample amount", "Sample amount Unit", "Comments"
+    ),
+    required_count = 5L,
+    sample_types = c("Cell Pellet", "Supernatant", "Blood", "Serum", "CSF", "Tissue")
+  )
+)
+
+sample_table_schema <- function(project_type) {
+  schema <- sample_table_schemas[[trim_scalar(project_type)]]
+  if (is.null(schema)) sample_table_schemas$proteomics else schema
+}
 
 template_path_for_project_type <- function(project_type) {
   filename <- unname(sample_template_files[trim_scalar(project_type)])
@@ -472,35 +512,13 @@ calculate_project_cost <- function(
   options <- project_pricing_options(project)
   snapshot_project_cost <- suppressWarnings(as.numeric(project$project_type_unit_cost %||% NA_real_))
   snapshot_sample_cost <- suppressWarnings(as.numeric(project$sample_type_unit_cost %||% NA_real_))
-  project_unit_cost <- if (isTRUE(use_snapshot) && length(snapshot_project_cost) > 0 &&
-      !is.na(snapshot_project_cost[[1]])) {
-    snapshot_project_cost[[1]]
-  } else {
-    load_option_unit_cost(con, options$project_group, options$project_value)
-  }
+  project_values <- split_joined_values(options$project_value)
   sample_values <- split_joined_values(options$sample_value)
-  if (length(sample_values) == 0 && nzchar(trim_scalar(options$sample_value))) {
-    sample_values <- trim_scalar(options$sample_value)
-  }
-  multiple_sample_types <- length(sample_values) > 1
-  sample_unit_costs <- if (multiple_sample_types) {
-    vapply(
-      sample_values,
-      function(sample_value) load_option_unit_cost(con, options$sample_group, sample_value),
-      numeric(1)
-    )
-  } else if (length(sample_values) == 1 && isTRUE(use_snapshot) &&
-      length(snapshot_sample_cost) > 0 && !is.na(snapshot_sample_cost[[1]])) {
-    stats::setNames(snapshot_sample_cost[[1]], sample_values)
-  } else if (length(sample_values) == 1) {
-    stats::setNames(
-      load_option_unit_cost(con, options$sample_group, sample_values[[1]]),
-      sample_values
-    )
-  } else {
-    numeric()
-  }
-  biological_samples <- suppressWarnings(as.integer(project$num_samples %||% 1L))
+  if (length(project_values) == 0 && nzchar(trim_scalar(options$project_value))) project_values <- trim_scalar(options$project_value)
+  if (length(sample_values) == 0 && nzchar(trim_scalar(options$sample_value))) sample_values <- trim_scalar(options$sample_value)
+
+  has_samples <- !is.null(samples) && is.data.frame(samples) && nrow(samples) > 0
+  biological_samples <- if (has_samples) nrow(samples) else suppressWarnings(as.integer(project$num_samples %||% 1L))
   if (is.na(biological_samples) || biological_samples < 1) biological_samples <- 1L
   technical_count <- if (is.null(technical_replicates)) {
     suppressWarnings(as.integer(project$technical_replicates %||% 0L))
@@ -508,30 +526,91 @@ calculate_project_cost <- function(
     suppressWarnings(as.integer(technical_replicates))
   }
   if (is.na(technical_count) || technical_count < 1) technical_count <- 1L
-  billable_units <- biological_samples * technical_count
-  project_subtotal <- billable_units * project_unit_cost
-  sample_counts <- sample_type_counts_from_samples(samples, sample_values)
-  has_complete_sample_counts <-
-    length(sample_values) > 0 &&
-    length(sample_counts) == length(sample_values) &&
-    sum(sample_counts) == biological_samples &&
-    all(sample_counts > 0)
-  biological_counts <- if (has_complete_sample_counts) {
-    as.integer(sample_counts)
-  } else {
-    rep.int(biological_samples, length(sample_unit_costs))
+
+  first_or_empty <- function(values) if (length(values) == 0) "" else values[[1]]
+  sample_column <- function(column_name, fallback) {
+    values <- if (has_samples && column_name %in% names(samples)) {
+      trimws(as.character(samples[[column_name]]))
+    } else {
+      rep("", biological_samples)
+    }
+    values[is.na(values)] <- ""
+    values[!nzchar(values)] <- fallback
+    values
   }
-  sample_billable_units <- biological_counts * technical_count
-  sample_rows <- data.frame(
-    label = names(sample_unit_costs),
-    biological_samples = biological_counts,
-    quantity = sample_billable_units,
-    unit_cost = as.numeric(sample_unit_costs),
-    subtotal = sample_billable_units * as.numeric(sample_unit_costs),
+  row_project_types <- sample_column("project_type", first_or_empty(project_values))
+  row_sample_types <- sample_column("sample_type", first_or_empty(sample_values))
+
+  rate_for_rows <- function(column_name, option_group, option_values, project_snapshot) {
+    rates <- rep(NA_real_, biological_samples)
+    if (has_samples && isTRUE(use_snapshot) && column_name %in% names(samples)) {
+      rates <- suppressWarnings(as.numeric(samples[[column_name]]))
+    }
+    use_project_snapshot <- isTRUE(use_snapshot) && length(project_snapshot) > 0 &&
+      !is.na(project_snapshot[[1]]) && length(unique(option_values[nzchar(option_values)])) <= 1
+    if (use_project_snapshot) rates[is.na(rates)] <- project_snapshot[[1]]
+    missing <- is.na(rates)
+    if (any(missing)) {
+      rates[missing] <- vapply(
+        option_values[missing],
+        function(value) load_option_unit_cost(con, option_group, value),
+        numeric(1)
+      )
+    }
+    rates
+  }
+  row_project_costs <- rate_for_rows(
+    "project_type_unit_cost", options$project_group, row_project_types, snapshot_project_cost
+  )
+  row_sample_costs <- rate_for_rows(
+    "sample_type_unit_cost", options$sample_group, row_sample_types, snapshot_sample_cost
+  )
+
+  pair_data <- data.frame(
+    project_type = row_project_types,
+    sample_type = row_sample_types,
+    project_unit_cost = row_project_costs,
+    sample_unit_cost = row_sample_costs,
     stringsAsFactors = FALSE
   )
-  sample_subtotal <- sum(sample_rows$subtotal)
-  sample_unit_cost <- if (billable_units > 0) sample_subtotal / billable_units else 0
+  pair_key <- interaction(
+    pair_data$project_type,
+    pair_data$sample_type,
+    pair_data$project_unit_cost,
+    pair_data$sample_unit_cost,
+    drop = TRUE,
+    lex.order = TRUE
+  )
+  split_pairs <- split(pair_data, pair_key, drop = TRUE)
+  pair_rows <- do.call(rbind, lapply(split_pairs, function(rows) {
+    project_type <- rows$project_type[[1]]
+    sample_type <- rows$sample_type[[1]]
+    label_parts <- c(project_type, sample_type)
+    label_parts <- label_parts[nzchar(label_parts)]
+    quantity <- nrow(rows)
+    project_unit_cost <- rows$project_unit_cost[[1]]
+    sample_unit_cost <- rows$sample_unit_cost[[1]]
+    data.frame(
+      project_type = project_type,
+      sample_type = sample_type,
+      label = if (length(label_parts) == 0) "Samples" else paste(label_parts, collapse = " / "),
+      biological_samples = quantity,
+      quantity = quantity,
+      project_unit_cost = project_unit_cost,
+      sample_unit_cost = sample_unit_cost,
+      unit_cost = project_unit_cost + sample_unit_cost,
+      project_subtotal = quantity * project_unit_cost,
+      sample_subtotal = quantity * sample_unit_cost,
+      subtotal = quantity * (project_unit_cost + sample_unit_cost),
+      stringsAsFactors = FALSE
+    )
+  }))
+  rownames(pair_rows) <- NULL
+  project_subtotal <- sum(pair_rows$project_subtotal)
+  sample_subtotal <- sum(pair_rows$sample_subtotal)
+  billable_units <- biological_samples
+  project_unit_cost <- if (biological_samples > 0) project_subtotal / biological_samples else 0
+  sample_unit_cost <- if (biological_samples > 0) sample_subtotal / biological_samples else 0
   base_cost <- project_subtotal + sample_subtotal
   additional <- if (is.null(additional_cost)) {
     suppressWarnings(as.numeric(project$additional_cost %||% 0))
@@ -545,7 +624,16 @@ calculate_project_cost <- function(
     billable_units = billable_units,
     project_label = options$project_value,
     sample_label = options$sample_value,
-    sample_rows = sample_rows,
+    pair_rows = pair_rows,
+    sample_rows = pair_rows,
+    sample_costs = data.frame(
+      row_index = if (has_samples && "row_index" %in% names(samples)) samples$row_index else seq_len(biological_samples),
+      project_type = row_project_types,
+      sample_type = row_sample_types,
+      project_type_unit_cost = row_project_costs,
+      sample_type_unit_cost = row_sample_costs,
+      stringsAsFactors = FALSE
+    ),
     project_unit_cost = project_unit_cost,
     sample_unit_cost = sample_unit_cost,
     project_subtotal = project_subtotal,
@@ -557,14 +645,14 @@ calculate_project_cost <- function(
 }
 
 cost_breakdown_sample_rows <- function(breakdown) {
-  rows <- breakdown$sample_rows
+  rows <- breakdown$pair_rows %||% breakdown$sample_rows
   if (!is.null(rows) && is.data.frame(rows) && nrow(rows) > 0) return(rows)
   data.frame(
-    label = first_non_empty(breakdown$sample_label, "Sample type"),
+    label = paste(c(first_non_empty(breakdown$project_label), first_non_empty(breakdown$sample_label))[nzchar(c(first_non_empty(breakdown$project_label), first_non_empty(breakdown$sample_label)))], collapse = " / "),
     biological_samples = suppressWarnings(as.integer(breakdown$biological_samples %||% 0)),
     quantity = suppressWarnings(as.integer(breakdown$billable_units %||% 0)),
-    unit_cost = suppressWarnings(as.numeric(breakdown$sample_unit_cost %||% 0)),
-    subtotal = suppressWarnings(as.numeric(breakdown$sample_subtotal %||% 0)),
+    unit_cost = suppressWarnings(as.numeric(breakdown$project_unit_cost %||% 0)) + suppressWarnings(as.numeric(breakdown$sample_unit_cost %||% 0)),
+    subtotal = suppressWarnings(as.numeric(breakdown$base_cost %||% 0)),
     stringsAsFactors = FALSE
   )
 }
@@ -574,15 +662,6 @@ project_cost_breakdown_ui <- function(project, breakdown, additional_comment = "
   rows <- list(
     tags$tr(tags$th(if (is_intact) "Samples" else "Biological samples"), tags$td(breakdown$biological_samples))
   )
-  rows <- c(rows, list(
-    tags$tr(
-      tags$th(breakdown$project_label),
-      tags$td(paste0(
-        breakdown$billable_units, " × ", format_euro(breakdown$project_unit_cost),
-        " = ", format_euro(breakdown$project_subtotal)
-      ))
-    )
-  ))
   sample_rows <- cost_breakdown_sample_rows(breakdown)
   rows <- c(rows, lapply(seq_len(nrow(sample_rows)), function(i) {
     tags$tr(
@@ -1556,7 +1635,7 @@ project_cost_breakdown_snapshot <- function(project) {
   is_intact <- identical(scalar_text(project$project_type), "intact_mass")
   technical_replicates <- if (is_intact) 1L else suppressWarnings(as.integer(project$technical_replicates %||% 0L))
   if (is.na(technical_replicates) || technical_replicates < 1) technical_replicates <- 1L
-  billable_units <- biological_samples * technical_replicates
+  billable_units <- biological_samples
   project_unit_cost <- suppressWarnings(as.numeric(project$project_type_unit_cost %||% 0))
   sample_unit_cost <- suppressWarnings(as.numeric(project$sample_type_unit_cost %||% 0))
   additional_cost <- suppressWarnings(as.numeric(project$additional_cost %||% 0))
@@ -1564,19 +1643,35 @@ project_cost_breakdown_snapshot <- function(project) {
   if (is.na(sample_unit_cost)) sample_unit_cost <- 0
   if (is.na(additional_cost)) additional_cost <- 0
   options <- project_pricing_options(project)
+  project_subtotal <- billable_units * project_unit_cost
+  sample_subtotal <- billable_units * sample_unit_cost
+  pair_label <- c(options$project_value, options$sample_value)
+  pair_label <- pair_label[nzchar(trimws(pair_label))]
   list(
     biological_samples = biological_samples,
     technical_replicates = technical_replicates,
     billable_units = billable_units,
     project_label = options$project_value,
     sample_label = options$sample_value,
+    pair_rows = data.frame(
+      label = if (length(pair_label) == 0) "Samples" else paste(pair_label, collapse = " / "),
+      biological_samples = biological_samples,
+      quantity = billable_units,
+      project_unit_cost = project_unit_cost,
+      sample_unit_cost = sample_unit_cost,
+      unit_cost = project_unit_cost + sample_unit_cost,
+      project_subtotal = project_subtotal,
+      sample_subtotal = sample_subtotal,
+      subtotal = project_subtotal + sample_subtotal,
+      stringsAsFactors = FALSE
+    ),
     project_unit_cost = project_unit_cost,
     sample_unit_cost = sample_unit_cost,
-    project_subtotal = billable_units * project_unit_cost,
-    sample_subtotal = billable_units * sample_unit_cost,
-    base_cost = billable_units * (project_unit_cost + sample_unit_cost),
+    project_subtotal = project_subtotal,
+    sample_subtotal = sample_subtotal,
+    base_cost = project_subtotal + sample_subtotal,
     additional_cost = additional_cost,
-    total_cost = billable_units * (project_unit_cost + sample_unit_cost) + additional_cost
+    total_cost = project_subtotal + sample_subtotal + additional_cost
   )
 }
 
@@ -1853,11 +1948,6 @@ write_project_report_pdf <- function(
   if (identical(document_type, "cost_estimate")) new_page()
   section("Cost breakdown")
   cost_row("Biological samples", "", as.character(cost_breakdown$biological_samples))
-  cost_row(
-    first_non_empty(cost_breakdown$project_label, "Project type"),
-    paste(cost_breakdown$billable_units, "x", pdf_currency(cost_breakdown$project_unit_cost)),
-    pdf_currency(cost_breakdown$project_subtotal)
-  )
   sample_cost_rows <- cost_breakdown_sample_rows(cost_breakdown)
   for (i in seq_len(nrow(sample_cost_rows))) {
     cost_row(
@@ -2199,7 +2289,6 @@ send_ms_cost_estimation_email <- function(con, project, report_file = NULL) {
     "<strong>Budget holder:</strong> ", html_escape(budget_holder), "<br>",
     "<strong>Cost center:</strong> ", html_escape(project$cost_center), "</p>",
     "<table style='border-collapse:collapse; min-width:420px;'>",
-    "<tr><td style='padding:5px 12px 5px 0;'>Project / analysis type</td><td style='padding:5px;text-align:right;'>", html_escape(format_euro(breakdown$project_subtotal)), "</td></tr>",
     sample_cost_html,
     "<tr><td style='padding:5px 12px 5px 0;'>Additional cost</td><td style='padding:5px;text-align:right;'>", html_escape(format_euro(breakdown$additional_cost)), "</td></tr>",
     "</table>",
@@ -2295,21 +2384,7 @@ validate_uploads <- function(upload, allowed_ext, max_mb, fasta = FALSE, text_on
 }
 
 sample_table_template_headers <- function(project_type) {
-  path <- template_path_for_project_type(project_type)
-  if (!file.exists(path)) return(sample_table_required_columns)
-
-  headers <- tryCatch(
-    names(utils::read.table(
-      path,
-      header = TRUE,
-      sep = "\t",
-      nrows = 0,
-      check.names = FALSE,
-      stringsAsFactors = FALSE
-    )),
-    error = function(e) character()
-  )
-  if (length(headers) == 0) sample_table_required_columns else headers
+  sample_table_schema(project_type)$headers
 }
 
 detect_table_separator <- function(path) {
@@ -2324,165 +2399,197 @@ detect_table_separator <- function(path) {
   separators[[which.max(counts)]]
 }
 
-read_sample_table_upload <- function(upload, project_type, num_samples = NULL, required = TRUE, selected_sample_types = NULL) {
+normalize_sample_header <- function(value) {
+  value <- trimws(as.character(value %||% ""))
+  value <- sub("\\s*\\([^()]*(tube|analysis)[^()]*\\)\\s*$", "", value, ignore.case = TRUE)
+  tolower(gsub("\\s+", " ", trimws(value)))
+}
+
+canonicalize_sheet_values <- function(values, allowed_values) {
+  values <- trimws(as.character(values))
+  allowed_values <- trimws(as.character(allowed_values))
+  positions <- match(tolower(values), tolower(allowed_values))
+  normalized <- values
+  normalized[!is.na(positions)] <- allowed_values[positions[!is.na(positions)]]
+  list(
+    values = normalized,
+    invalid = unique(values[is.na(positions) & nzchar(values)])
+  )
+}
+
+sample_sheet_set_mismatch <- function(label, sheet_values, selected_values) {
+  sheet_values <- unique(trimws(as.character(sheet_values)))
+  selected_values <- unique(trimws(as.character(selected_values %||% character())))
+  sheet_values <- sheet_values[nzchar(sheet_values)]
+  selected_values <- selected_values[nzchar(selected_values)]
+  if (length(selected_values) == 0) return(character())
+  sheet_only <- sheet_values[!(tolower(sheet_values) %in% tolower(selected_values))]
+  form_only <- selected_values[!(tolower(selected_values) %in% tolower(sheet_values))]
+  if (length(sheet_only) == 0 && length(form_only) == 0) return(character())
+  details <- c(
+    if (length(sheet_only) > 0) paste0("only in the sample sheet: ", paste(sheet_only, collapse = ", ")) else character(),
+    if (length(form_only) > 0) paste0("only in the submission form: ", paste(form_only, collapse = ", ")) else character()
+  )
+  paste0(label, " values do not match (", paste(details, collapse = "; "), ").")
+}
+
+read_sample_table_upload <- function(
+  upload,
+  project_type,
+  num_samples = NULL,
+  required = TRUE,
+  selected_project_types = NULL,
+  selected_sample_types = NULL
+) {
   if (is.null(upload) || nrow(upload) == 0) {
     if (!isTRUE(required)) return(list(errors = character(), table = NULL))
-    return(list(errors = "Sample overview table upload is required.", table = NULL))
+    return(list(errors = "Sample overview workbook upload is required.", table = NULL, replicate_count = 0L))
   }
 
   original <- upload$name[[1]]
   ext <- safe_file_ext(original)
-  max_mb <- as.numeric(Sys.getenv("MS_MAX_TEXT_MB", "20"))
+  max_mb <- as.numeric(Sys.getenv("MS_MAX_SAMPLE_SHEET_MB", Sys.getenv("MS_MAX_TEXT_MB", "20")))
   max_bytes <- max_mb * 1024^2
   errors <- character()
 
-  if (ext %in% c("xls", "xlsx")) {
+  if (!identical(ext, "xlsx")) {
     return(list(
-      errors = paste0(original, ": Excel files are not accepted here. Please export the table as .txt, .csv, or .tsv."),
-      table = NULL
+      errors = paste0(original, ": only the provided .xlsx sample-sheet template is accepted."),
+      table = NULL,
+      replicate_count = 0L
     ))
-  }
-  if (!(ext %in% c("txt", "csv", "tsv"))) {
-    return(list(errors = paste0(original, ": allowed extensions are .txt, .csv, or .tsv."), table = NULL))
   }
   if (!is.na(upload$size[[1]]) && upload$size[[1]] > max_bytes) {
     errors <- c(errors, paste0(original, ": file is larger than ", max_mb, " MB."))
   }
-
-  text_error <- validate_text_file(upload$datapath[[1]])
-  if (!is.null(text_error)) errors <- c(errors, paste(original, text_error))
-  if (length(errors) > 0) return(list(errors = errors, table = NULL))
-
-  sep <- detect_table_separator(upload$datapath[[1]])
-  table <- tryCatch(
-    utils::read.table(
-      upload$datapath[[1]],
-      header = TRUE,
-      sep = sep,
-      quote = "\"",
-      comment.char = "",
-      check.names = FALSE,
-      stringsAsFactors = FALSE,
-      na.strings = character(),
-      strip.white = TRUE,
-      fill = FALSE
-    ),
-    error = function(e) e
-  )
-  if (inherits(table, "error")) {
-    return(list(errors = paste(original, "could not be parsed:", conditionMessage(table)), table = NULL))
-  }
-
-  expected <- sample_table_template_headers(project_type)
-  if (!identical(names(table), expected)) {
-    errors <- c(errors, paste0(
-      "Sample overview table columns must be exactly: ",
-      paste(expected, collapse = ", "),
-      "."
+  if (length(errors) > 0) return(list(errors = errors, table = NULL, replicate_count = 0L))
+  if (!requireNamespace("readxl", quietly = TRUE)) {
+    return(list(
+      errors = "The server is missing the readxl package required to read .xlsx sample sheets.",
+      table = NULL,
+      replicate_count = 0L
     ))
   }
 
-  required_headers <- expected[!grepl("\\(optional\\)", expected, ignore.case = TRUE)]
-  for (column_name in required_headers) {
-    if (column_name %in% names(table)) {
+  raw <- tryCatch(
+    readxl::read_excel(
+      upload$datapath[[1]],
+      sheet = 1,
+      col_names = FALSE,
+      .name_repair = "minimal"
+    ),
+    error = function(e) e
+  )
+  if (inherits(raw, "error")) {
+    return(list(
+      errors = paste(original, "could not be read as an .xlsx workbook:", conditionMessage(raw)),
+      table = NULL,
+      replicate_count = 0L
+    ))
+  }
+
+  schema <- sample_table_schema(project_type)
+  expected <- schema$headers
+  expected_columns <- length(expected)
+  raw <- as.data.frame(raw, stringsAsFactors = FALSE, check.names = FALSE)
+  if (nrow(raw) < schema$header_row || ncol(raw) < expected_columns) {
+    return(list(
+      errors = paste0(original, ": the first worksheet does not match the ", project_type_template_label(project_type), " template."),
+      table = NULL,
+      replicate_count = 0L
+    ))
+  }
+
+  uploaded_headers <- vapply(
+    raw[schema$header_row, seq_len(expected_columns), drop = FALSE],
+    function(value) trim_scalar(value),
+    character(1)
+  )
+  if (!identical(
+    unname(vapply(uploaded_headers, normalize_sample_header, character(1))),
+    unname(vapply(expected, normalize_sample_header, character(1)))
+  )) {
+    return(list(
+      errors = paste0(
+        "The first worksheet columns do not match the selected template. Expected: ",
+        paste(expected, collapse = ", "), "."
+      ),
+      table = NULL,
+      replicate_count = 0L
+    ))
+  }
+
+  if (nrow(raw) < schema$data_start_row) {
+    table <- as.data.frame(setNames(rep(list(character()), expected_columns), expected), check.names = FALSE)
+  } else {
+    table <- raw[seq.int(schema$data_start_row, nrow(raw)), seq_len(expected_columns), drop = FALSE]
+    names(table) <- expected
+    for (column_name in names(table)) {
       values <- trimws(as.character(table[[column_name]]))
       values[is.na(values)] <- ""
-      if (any(!nzchar(values))) {
-        errors <- c(errors, paste0("Every sample row needs a value in '", column_name, "'."))
-      }
+      table[[column_name]] <- values
+    }
+    populated <- apply(table, 1, function(row) any(nzchar(row)))
+    table <- table[populated, , drop = FALSE]
+    rownames(table) <- NULL
+  }
+
+  if (nrow(table) == 0) {
+    errors <- c(errors, "The first worksheet must contain at least one sample row.")
+  }
+  required_headers <- expected[seq_len(schema$required_count)]
+  for (column_name in required_headers) {
+    if (nrow(table) > 0 && any(!nzchar(table[[column_name]]))) {
+      errors <- c(errors, paste0("Every sample row needs a value in the mandatory '", column_name, "' column."))
     }
   }
 
-  expected_rows_supplied <- !is.null(num_samples) && length(num_samples) > 0 && !all(is.na(num_samples))
-  if (!expected_rows_supplied) {
-    if (nrow(table) == 0) {
-      errors <- c(errors, "The uploaded sample overview table must contain at least one sample row.")
+  identifier_column <- expected[[1]]
+  if (nrow(table) > 0) {
+    identifiers <- table[[identifier_column]]
+    duplicates <- unique(identifiers[duplicated(identifiers) & nzchar(identifiers)])
+    if (length(duplicates) > 0) {
+      errors <- c(errors, paste0(identifier_column, " values must be unique. Duplicates: ", paste(duplicates, collapse = ", "), "."))
     }
+  }
+
+  if (!is.null(schema$project_types) && "Project Type" %in% names(table)) {
+    canonical <- canonicalize_sheet_values(table[["Project Type"]], schema$project_types)
+    table[["Project Type"]] <- canonical$values
+    if (length(canonical$invalid) > 0) {
+      errors <- c(errors, paste0("Invalid Project Type value(s) in the sample sheet: ", paste(canonical$invalid, collapse = ", "), "."))
+    }
+    errors <- c(errors, sample_sheet_set_mismatch(
+      "Project Type",
+      table[["Project Type"]],
+      selected_project_types
+    ))
+  }
+
+  if (!is.null(schema$sample_types) && "Sample Type" %in% names(table)) {
+    canonical <- canonicalize_sheet_values(table[["Sample Type"]], schema$sample_types)
+    table[["Sample Type"]] <- canonical$values
+    if (length(canonical$invalid) > 0) {
+      errors <- c(errors, paste0("Invalid Sample Type value(s) in the sample sheet: ", paste(canonical$invalid, collapse = ", "), "."))
+    }
+    errors <- c(errors, sample_sheet_set_mismatch(
+      "Sample Type",
+      table[["Sample Type"]],
+      selected_sample_types
+    ))
+  }
+
+  replicate_count <- if ("Replicate" %in% names(table)) {
+    length(unique(table[["Replicate"]][nzchar(table[["Replicate"]])]))
   } else {
-    expected_rows <- suppressWarnings(as.integer(num_samples))
-    if (is.na(expected_rows) || expected_rows < 1) {
-      errors <- c(errors, "Biological Samples must be at least 1 before the sample table can be validated.")
-    } else if (nrow(table) == 0) {
-      errors <- c(errors, paste0("The uploaded sample overview table contains no sample rows. Add ", expected_rows, " sample row", ifelse(expected_rows == 1, "", "s"), " below the header."))
-    } else if (nrow(table) != expected_rows) {
-      errors <- c(errors, paste0("Sample overview table has ", nrow(table), " rows, but Biological Samples is ", expected_rows, "."))
-    }
+    0L
   }
 
-  sample_table_column <- function(table, column_name) {
-    if (column_name %in% names(table)) as.character(table[[column_name]]) else rep("", nrow(table))
-  }
-
-  if ("Tube_ID" %in% names(table)) {
-    tube_ids <- trimws(sample_table_column(table, "Tube_ID"))
-    if (any(!nzchar(tube_ids))) errors <- c(errors, "Every sample row needs a Tube_ID.")
-    duplicates <- unique(tube_ids[duplicated(tube_ids) & nzchar(tube_ids)])
-    if (length(duplicates) > 0) {
-      errors <- c(errors, paste("Tube_ID values must be unique. Duplicates:", paste(duplicates, collapse = ", ")))
-    }
-    table[["Tube_ID"]] <- tube_ids
-  }
-
-  if ("Tube ID" %in% names(table)) {
-    tube_ids <- trimws(sample_table_column(table, "Tube ID"))
-    if (any(!nzchar(tube_ids))) errors <- c(errors, "Every sample row needs a Tube ID.")
-    duplicates <- unique(tube_ids[duplicated(tube_ids) & nzchar(tube_ids)])
-    if (length(duplicates) > 0) {
-      errors <- c(errors, paste("Tube ID values must be unique. Duplicates:", paste(duplicates, collapse = ", ")))
-    }
-    table[["Tube ID"]] <- tube_ids
-  }
-
-  if ("Sample Name" %in% names(table)) {
-    sample_names <- trimws(sample_table_column(table, "Sample Name"))
-    if (any(!nzchar(sample_names))) errors <- c(errors, "Every sample row needs a Sample Name.")
-    table[["Sample Name"]] <- sample_names
-  }
-
-  if ("Control?" %in% names(table)) {
-    controls <- trimws(sample_table_column(table, "Control?"))
-    invalid_controls <- unique(controls[!tolower(controls) %in% c("yes", "no")])
-    invalid_controls <- invalid_controls[nzchar(invalid_controls)]
-    if (length(invalid_controls) > 0) {
-      errors <- c(errors, paste("Control? accepts only Yes or No. Invalid values:", paste(invalid_controls, collapse = ", ")))
-    }
-    if (any(!nzchar(controls))) errors <- c(errors, "Every sample row needs Control? set to Yes or No.")
-    table[["Control?"]] <- ifelse(tolower(controls) == "yes", "Yes", ifelse(tolower(controls) == "no", "No", controls))
-  }
-
-  for (col in names(table)) {
-    table[[col]] <- trimws(as.character(table[[col]]))
-  }
-
-  if (identical(trim_scalar(project_type), "metabolomics") && "Sample type" %in% names(table)) {
-    selected_types <- trimws(as.character(selected_sample_types %||% character()))
-    selected_types <- selected_types[nzchar(selected_types)]
-    normalized_types <- vapply(
-      table[["Sample type"]],
-      normalize_metabolomics_sample_type,
-      character(1),
-      allowed_types = selected_types
-    )
-    table[["Sample type"]] <- normalized_types
-    if (length(selected_types) > 0) {
-      unexpected <- setdiff(unique(normalized_types[nzchar(normalized_types)]), selected_types)
-      missing <- setdiff(selected_types, unique(normalized_types[nzchar(normalized_types)]))
-      if (length(unexpected) > 0) {
-        errors <- c(errors, paste0(
-          "Sample type values in the sample overview table do not match the selected project sample types: ",
-          paste(unexpected, collapse = ", "), "."
-        ))
-      }
-      if (length(missing) > 0) {
-        errors <- c(errors, paste0(
-          "The following selected sample types have no rows in the sample overview table: ",
-          paste(missing, collapse = ", "), "."
-        ))
-      }
-    }
-  }
-
-  list(errors = errors[nzchar(errors)], table = if (length(errors) > 0) NULL else table)
+  list(
+    errors = unique(errors[nzchar(errors)]),
+    table = table,
+    replicate_count = as.integer(replicate_count)
+  )
 }
 
 sample_rows_from_table <- function(sample_table) {
@@ -2493,7 +2600,10 @@ sample_rows_from_table <- function(sample_table) {
       condition = character(),
       replicate = character(),
       is_control = integer(),
+      project_type = character(),
       sample_type = character(),
+      project_type_unit_cost = numeric(),
+      sample_type_unit_cost = numeric(),
       description = character(),
       stringsAsFactors = FALSE
     ))
@@ -2501,7 +2611,17 @@ sample_rows_from_table <- function(sample_table) {
 
   descriptive_tube_column <- "Sample Number (clearly indicated on tube)"
   descriptive_name_column <- "Sample Name (used for data analysis)"
-  tube_column <- if ("Tube ID" %in% names(sample_table)) "Tube ID" else if ("Tube_ID" %in% names(sample_table)) "Tube_ID" else if (descriptive_tube_column %in% names(sample_table)) descriptive_tube_column else NULL
+  tube_column <- if ("Tube ID" %in% names(sample_table)) {
+    "Tube ID"
+  } else if ("Sample Number" %in% names(sample_table)) {
+    "Sample Number"
+  } else if ("Tube_ID" %in% names(sample_table)) {
+    "Tube_ID"
+  } else if (descriptive_tube_column %in% names(sample_table)) {
+    descriptive_tube_column
+  } else {
+    NULL
+  }
   name_column <- if ("Sample Name" %in% names(sample_table)) "Sample Name" else if (descriptive_name_column %in% names(sample_table)) descriptive_name_column else NULL
   n <- nrow(sample_table)
   value_column <- function(column_name) {
@@ -2527,7 +2647,10 @@ sample_rows_from_table <- function(sample_table) {
     condition = value_column("Condition"),
     replicate = value_column("Replicate"),
     is_control = as.integer(tolower(value_column("Control?")) == "yes"),
-    sample_type = value_column("Sample type"),
+    project_type = value_column("Project Type"),
+    sample_type = value_column("Sample Type"),
+    project_type_unit_cost = rep(NA_real_, n),
+    sample_type_unit_cost = rep(NA_real_, n),
     description = combined_description,
     stringsAsFactors = FALSE
   )
@@ -2930,7 +3053,9 @@ backfill_project_sample_types <- function(con, project_id, samples) {
 
 load_project_samples <- function(con, project_id) {
   load_rows <- function() dbGetQuery(con, "
-    SELECT id, row_index, tube_id, condition, replicate, is_control, sample_type, description
+    SELECT id, row_index, tube_id, condition, replicate, is_control,
+           project_type, sample_type, project_type_unit_cost, sample_type_unit_cost,
+           description
     FROM project_samples
     WHERE project_id = ?
     ORDER BY row_index
@@ -3778,16 +3903,10 @@ server <- function(input, output, session) {
         if (file.exists(path)) {
           file.copy(path, file, overwrite = TRUE)
         } else {
-          utils::write.table(
-            as.data.frame(setNames(rep(list(character()), length(sample_table_required_columns)), sample_table_required_columns)),
-            file = file,
-            sep = "\t",
-            row.names = FALSE,
-            quote = FALSE
-          )
+          stop("The requested .xlsx sample-sheet template is unavailable.")
         }
       },
-      contentType = "text/tab-separated-values"
+      contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     )
   }
 
@@ -3891,17 +4010,17 @@ server <- function(input, output, session) {
         div(
           class = "info-note",
           if (identical(input$project_type, "intact_mass")) {
-            "Required for Intact projects. Upload a non-empty tab-delimited table using the Intact template. Uploads may be .txt, .csv, or .tsv."
+            "Required for Intact projects. Upload the completed .xlsx template; only its first worksheet is imported and stored as a tab-delimited text file."
           } else {
-            "Required. Download the tab-delimited .txt template for the selected project type and fill it locally. Uploads may be .txt, .csv, or .tsv files using tab, comma, or semicolon separators."
+            "Required. Download and complete the .xlsx template. The first worksheet contains the sample list; locked example worksheets are for guidance and are not imported."
           }
         ),
         div(
           class = "sample-upload-actions",
           fileInput(
             "sample_table_upload",
-            "Upload sample overview table (required) (.txt / .csv / .tsv)",
-            accept = c(".txt", ".csv", ".tsv")
+            "Upload sample overview workbook (required) (.xlsx)",
+            accept = ".xlsx"
           ),
           downloadButton("download_selected_template", paste("Download", project_type_template_label(input$project_type), "Template"))
         ),
@@ -3950,7 +4069,7 @@ server <- function(input, output, session) {
               6,
               textInput("submission_date", field_label("Date of project submission *", "Auto-set to today."), value = as.character(Sys.Date())),
               readonly_numeric_input("num_samples", field_label("Biological Samples", "Automatically calculated from the number of rows in the uploaded sample overview table."), value = 0, min = 0, step = 1),
-              numericInput("technical_replicates", field_label("Technical replicates *", "Number of repeated measurements of the same biological sample."), value = 0, min = 0, step = 1),
+              readonly_numeric_input("technical_replicates", field_label("Replicates", "Automatically calculated from the unique values in the Replicate column of the uploaded sample sheet."), value = 0, min = 0, step = 1),
               selectizeInput(
                 "metabolomics_species",
                 field_label("Species", "Human, mouse, rat, yeast, E. coli, other; multiple entries allowed."),
@@ -3979,12 +4098,12 @@ server <- function(input, output, session) {
               6,
               textInput("submission_date", field_label("Date of project submission *", "Auto-set to today."), value = as.character(Sys.Date())),
               readonly_numeric_input("num_samples", field_label("Biological Samples", "Automatically calculated from the number of rows in the uploaded sample overview table."), value = 0, min = 0, step = 1),
-              numericInput("technical_replicates", field_label("Technical replicates *", "Number of repeated measurements of the same biological sample."), value = 0, min = 0, step = 1)
+              readonly_numeric_input("technical_replicates", field_label("Replicates", "Automatically calculated from the unique values in the Replicate column of the uploaded sample sheet."), value = 0, min = 0, step = 1)
             ),
             column(
               6,
               conditionalPanel(
-                condition = "/(solution|gel band|on-beads|supernatant|enrichement)/i.test(String(input.proteomics_sample_type || '')) || ['ready-to-load (digested)', 'ready-to-load (digested+desalted)'].indexOf(String(input.proteomics_sample_type || '').toLowerCase()) >= 0",
+                condition = "/(solution|gel band|on-beads|supernatant|enrichment)/i.test(String(input.proteomics_sample_type || '')) || ['ready-to-load (digested)', 'ready-to-load (digested+desalted)'].indexOf(String(input.proteomics_sample_type || '').toLowerCase()) >= 0",
                 conditionalPanel(
                   condition = "['ready-to-load (digested)', 'ready-to-load (digested+desalted)'].indexOf(String(input.proteomics_sample_type || '').toLowerCase()) < 0",
                   textAreaInput(
@@ -4145,7 +4264,8 @@ server <- function(input, output, session) {
     result <- read_sample_table_upload(
       input$sample_table_upload,
       input$project_type,
-      selected_sample_types = input$metabolomics_sample_type
+      selected_project_types = if (identical(input$project_type, "proteomics")) input$proteomics_project_type else NULL,
+      selected_sample_types = if (identical(input$project_type, "proteomics")) input$proteomics_sample_type else if (identical(input$project_type, "metabolomics")) input$metabolomics_sample_type else NULL
     )
     if (length(result$errors) > 0) {
       return(div(
@@ -4156,22 +4276,35 @@ server <- function(input, output, session) {
     }
     div(
       class = "info-note",
-      paste0("Sample table parsed successfully: ", nrow(result$table), " rows.")
+      paste0(
+        "Sample sheet parsed successfully: ", nrow(result$table), " biological sample rows",
+        if (result$replicate_count > 0) paste0(" and ", result$replicate_count, " unique replicate value", if (result$replicate_count == 1) "" else "s") else "",
+        "."
+      )
     )
   })
 
-  observeEvent(list(input$sample_table_upload, input$project_type, input$metabolomics_sample_type), {
+  observeEvent(list(
+    input$sample_table_upload,
+    input$project_type,
+    input$proteomics_project_type,
+    input$proteomics_sample_type,
+    input$metabolomics_sample_type
+  ), {
     if (is.null(input$sample_table_upload) || nrow(input$sample_table_upload) == 0) {
       updateNumericInput(session, "num_samples", value = 0)
+      updateNumericInput(session, "technical_replicates", value = 0)
       return()
     }
     result <- read_sample_table_upload(
       input$sample_table_upload,
       input$project_type,
-      selected_sample_types = input$metabolomics_sample_type
+      selected_project_types = if (identical(input$project_type, "proteomics")) input$proteomics_project_type else NULL,
+      selected_sample_types = if (identical(input$project_type, "proteomics")) input$proteomics_sample_type else if (identical(input$project_type, "metabolomics")) input$metabolomics_sample_type else NULL
     )
     row_count <- if (is.null(result$table)) 0L else nrow(result$table)
     updateNumericInput(session, "num_samples", value = row_count)
+    updateNumericInput(session, "technical_replicates", value = result$replicate_count %||% 0L)
   }, ignoreInit = TRUE)
 
   type_specific_new_project_ui <- function(project_type, con, refs) {
@@ -4219,7 +4352,7 @@ server <- function(input, output, session) {
         ),
         selectizeInput("proteomics_ptms", field_label("PTMs / Variable modifications", "Select modifications to include in search."), choices = load_choice_values(con, "ptm_variable_modifications"), multiple = TRUE),
         conditionalPanel(
-          "(input.proteomics_project_type || []).indexOf('Crosslinking') >= 0",
+          "(input.proteomics_project_type || []).some(function(value) { return String(value).indexOf('Crosslinking') === 0; })",
           selectInput("proteomics_crosslinker", field_label("Crosslinker", "Shown for XL-MS.", "PhoX, DSS/BS3, DSSO, EDC"), choices = c("", load_choice_values(con, "crosslinker")))
         )
       ))
@@ -4266,17 +4399,10 @@ server <- function(input, output, session) {
       input$sample_table_upload,
       selected_type,
       required = TRUE,
-      selected_sample_types = if (identical(selected_type, "metabolomics")) input$metabolomics_sample_type else NULL
+      selected_project_types = if (identical(selected_type, "proteomics")) input$proteomics_project_type else NULL,
+      selected_sample_types = if (identical(selected_type, "proteomics")) input$proteomics_sample_type else if (identical(selected_type, "metabolomics")) input$metabolomics_sample_type else NULL
     )
     errors <- c(errors, sample_table_result$errors)
-
-    if (!identical(selected_type, "intact_mass")) {
-      technical_replicates <- suppressWarnings(as.numeric(input$technical_replicates %||% NA_real_))
-      if (is.na(technical_replicates) || !is.finite(technical_replicates) ||
-          technical_replicates < 0 || technical_replicates != floor(technical_replicates)) {
-        errors <- c(errors, "Technical replicates must be a non-negative integer.")
-      }
-    }
 
     if (!(selected_type %in% c("intact_mass", "proteomics", "metabolomics"))) {
       errors <- c(errors, "Choose a measurement type.")
@@ -4371,7 +4497,8 @@ server <- function(input, output, session) {
       input$sample_table_upload,
       input$project_type,
       required = TRUE,
-      selected_sample_types = if (identical(input$project_type, "metabolomics")) input$metabolomics_sample_type else NULL
+      selected_project_types = if (identical(input$project_type, "proteomics")) input$proteomics_project_type else NULL,
+      selected_sample_types = if (identical(input$project_type, "proteomics")) input$proteomics_sample_type else if (identical(input$project_type, "metabolomics")) input$metabolomics_sample_type else NULL
     )
     if (length(sample_table_result$errors) > 0) {
       showNotification(paste(sample_table_result$errors, collapse = "\n"), type = "error", duration = 12)
@@ -4398,7 +4525,7 @@ server <- function(input, output, session) {
       submission_date = trim_scalar(input$submission_date, as.character(Sys.Date())),
       submission_time = "",
       num_samples = as.integer(nrow(sample_table_result$table)),
-      technical_replicates = if (identical(input$project_type, "intact_mass")) 0L else as.integer(input$technical_replicates),
+      technical_replicates = if (identical(input$project_type, "intact_mass")) 0L else sample_table_result$replicate_count,
       sample_buffer = trim_scalar(input$sample_buffer),
       concentration_determination = trim_scalar(input$concentration_determination),
       concentration_method = trim_scalar(input$concentration_method),
@@ -4432,12 +4559,11 @@ server <- function(input, output, session) {
 
     if (input$project_type == "proteomics") {
       full_preparation_sample_types <- c(
-        "In-solution",
-        "In-solution Digest",
+        "In Solution",
         "Gel Band /Gel Lane",
         "On-beads",
         "Supernatant",
-        "Enrichement (PTM)"
+        "Enrichment (PTM)"
       )
       ready_to_load_sample_types <- c(
         "ready-to-load (digested)",
@@ -4446,7 +4572,7 @@ server <- function(input, output, session) {
       selected_proteomics_sample_types <- trimws(as.character(input$proteomics_sample_type %||% character()))
       selected_proteomics_sample_types <- selected_proteomics_sample_types[nzchar(selected_proteomics_sample_types)]
       if (any(selected_proteomics_sample_types %in% full_preparation_sample_types) ||
-          any(grepl("solution|gel band|on-beads|supernatant|enrichement", selected_proteomics_sample_types, ignore.case = TRUE))) {
+          any(grepl("solution|gel band|on-beads|supernatant|enrichment", selected_proteomics_sample_types, ignore.case = TRUE))) {
         project_values$sample_amount <- ""
       } else if (all(selected_proteomics_sample_types %in% ready_to_load_sample_types)) {
         project_values$sample_buffer <- ""
@@ -4530,6 +4656,10 @@ server <- function(input, output, session) {
     project_values$additional_cost <- 0
     project_values$additional_cost_comment <- ""
     project_values$total_cost <- initial_costs$total_cost
+    samples$project_type <- initial_costs$sample_costs$project_type
+    samples$sample_type <- initial_costs$sample_costs$sample_type
+    samples$project_type_unit_cost <- initial_costs$sample_costs$project_type_unit_cost
+    samples$sample_type_unit_cost <- initial_costs$sample_costs$sample_type_unit_cost
 
     tryCatch({
       dbBegin(con)
@@ -4565,7 +4695,10 @@ server <- function(input, output, session) {
           condition = samples$condition[i],
           replicate = samples$replicate[i],
           is_control = samples$is_control[i],
+          project_type = samples$project_type[i],
           sample_type = samples$sample_type[i],
+          project_type_unit_cost = samples$project_type_unit_cost[i],
+          sample_type_unit_cost = samples$sample_type_unit_cost[i],
           description = samples$description[i]
         ))
       }
@@ -4745,7 +4878,7 @@ server <- function(input, output, session) {
               if (!identical(scalar_text(project$project_type), "intact_mass")) div(
                 class = "project-edit-sample-counts",
                 readonly_numeric_input("edit_num_samples", "Biological Samples", value = project$num_samples, min = 0, step = 1),
-                numericInput("edit_technical_replicates", "Technical replicates", value = project$technical_replicates %||% 0, min = 0, step = 1)
+                readonly_numeric_input("edit_technical_replicates", "Replicates (from sample sheet)", value = project$technical_replicates %||% 0, min = 0, step = 1)
               ),
               uiOutput("edit_status_history")
             )
