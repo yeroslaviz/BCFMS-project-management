@@ -1127,7 +1127,8 @@ load_staff_choices <- function(con, include_blank = TRUE) {
   staff <- dbGetQuery(con, "
     SELECT id, username, full_name, role
     FROM users
-    WHERE role IN ('admin', 'technician') OR COALESCE(is_admin, 0) = 1
+    WHERE (role IN ('admin', 'technician') OR COALESCE(is_admin, 0) = 1)
+      AND lower(username) != 'admin'
     ORDER BY role DESC, full_name, username
   ")
   if (nrow(staff) == 0) {
