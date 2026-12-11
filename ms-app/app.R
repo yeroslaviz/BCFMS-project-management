@@ -3772,8 +3772,8 @@ server <- function(input, output, session) {
     }
     if (identical(project_type, "proteomics")) {
       return(fluidRow(
-        column(6, selectInput("proteomics_project_type", "Project Type *", choices = load_choice_values(con, "proteomics_project_type"))),
-        column(6, selectInput("proteomics_sample_type", field_label("Sample Type *", "Selecting Gel Band /Gel Lane shows the gel image upload and confirmation."), choices = load_choice_values(con, "proteomics_sample_type")))
+        column(6, selectizeInput("proteomics_project_type", "Project Type *", choices = load_choice_values(con, "proteomics_project_type"), multiple = TRUE, options = list(placeholder = "Select one or more project types"))),
+        column(6, selectizeInput("proteomics_sample_type", field_label("Sample Type *", "Selecting one or more sample types is allowed. Gel Band /Gel Lane shows the gel image upload and confirmation."), choices = load_choice_values(con, "proteomics_sample_type"), multiple = TRUE, options = list(placeholder = "Select one or more sample types")))
       ))
     }
     fluidRow(
@@ -3921,9 +3921,9 @@ server <- function(input, output, session) {
             column(
               6,
               conditionalPanel(
-                condition = "/(solution|gel band|on-beads|supernatant|enrichement)/i.test(input.proteomics_sample_type || '') || ['ready-to-load (digested)', 'ready-to-load (digested+desalted)'].indexOf((input.proteomics_sample_type || '').toLowerCase()) >= 0",
+                condition = "/(solution|gel band|on-beads|supernatant|enrichement)/i.test(String(input.proteomics_sample_type || '')) || ['ready-to-load (digested)', 'ready-to-load (digested+desalted)'].indexOf(String(input.proteomics_sample_type || '').toLowerCase()) >= 0",
                 conditionalPanel(
-                  condition = "['ready-to-load (digested)', 'ready-to-load (digested+desalted)'].indexOf((input.proteomics_sample_type || '').toLowerCase()) < 0",
+                  condition = "['ready-to-load (digested)', 'ready-to-load (digested+desalted)'].indexOf(String(input.proteomics_sample_type || '').toLowerCase()) < 0",
                   textAreaInput(
                     "sample_buffer",
                     field_label("Buffer / Solvent", "List buffer type, salts, detergents, reducing agents, glycerol %, pH, and organic co-solvents. PBS, HEPES, and Tris can interfere with ESI."),
@@ -3947,7 +3947,7 @@ server <- function(input, output, session) {
                 )
               ),
               conditionalPanel(
-                condition = "['cell pellet', 'protein pellet', 'tissue'].indexOf((input.proteomics_sample_type || '').toLowerCase()) >= 0",
+                condition = "['cell pellet', 'protein pellet', 'tissue'].indexOf(String(input.proteomics_sample_type || '').toLowerCase()) >= 0",
                 textInput(
                   "sample_amount",
                   field_label("Sample amount", "Describe the total amount of submitted material.", "1 mg protein, 1e6 cells, 5 mg tissue")
@@ -4156,7 +4156,7 @@ server <- function(input, output, session) {
         ),
         selectizeInput("proteomics_ptms", field_label("PTMs / Variable modifications", "Select modifications to include in search."), choices = load_choice_values(con, "ptm_variable_modifications"), multiple = TRUE),
         conditionalPanel(
-          "input.proteomics_project_type == 'Crosslinking'",
+          "(input.proteomics_project_type || []).indexOf('Crosslinking') >= 0",
           selectInput("proteomics_crosslinker", field_label("Crosslinker", "Shown for XL-MS.", "PhoX, DSS/BS3, DSSO, EDC"), choices = c("", load_choice_values(con, "crosslinker")))
         )
       ))
@@ -4238,7 +4238,8 @@ server <- function(input, output, session) {
         proteomics_acquisition_mode = "Acquisition mode"
       )
       for (id in names(proteomics_required)) {
-        if (!non_empty(input[[id]])) errors <- c(errors, paste(proteomics_required[[id]], "is required."))
+        selected_values <- trimws(as.character(input[[id]] %||% character()))
+        if (length(selected_values) == 0 || !any(nzchar(selected_values))) errors <- c(errors, paste(proteomics_required[[id]], "is required."))
       }
       if (is.null(input$proteomics_species) || length(input$proteomics_species) == 0) {
         errors <- c(errors, "Species is required.")
@@ -4379,11 +4380,12 @@ server <- function(input, output, session) {
         "ready-to-load (digested)",
         "ready-to-load (digested+desalted)"
       )
-      selected_proteomics_sample_type <- trim_scalar(input$proteomics_sample_type)
-      if (selected_proteomics_sample_type %in% full_preparation_sample_types ||
-          grepl("solution|gel band|on-beads|supernatant|enrichement", selected_proteomics_sample_type, ignore.case = TRUE)) {
+      selected_proteomics_sample_types <- trimws(as.character(input$proteomics_sample_type %||% character()))
+      selected_proteomics_sample_types <- selected_proteomics_sample_types[nzchar(selected_proteomics_sample_types)]
+      if (any(selected_proteomics_sample_types %in% full_preparation_sample_types) ||
+          any(grepl("solution|gel band|on-beads|supernatant|enrichement", selected_proteomics_sample_types, ignore.case = TRUE))) {
         project_values$sample_amount <- ""
-      } else if (selected_proteomics_sample_type %in% ready_to_load_sample_types) {
+      } else if (all(selected_proteomics_sample_types %in% ready_to_load_sample_types)) {
         project_values$sample_buffer <- ""
         project_values$concentration_method <- ""
         project_values$sample_volume <- ""
@@ -4397,9 +4399,9 @@ server <- function(input, output, session) {
         project_values$sample_volume_unit <- ""
       }
       project_values <- c(project_values, list(
-        proteomics_project_type = trim_scalar(input$proteomics_project_type),
+        proteomics_project_type = join_values(input$proteomics_project_type),
         proteomics_project_type_other = trim_scalar(input$proteomics_project_type_other),
-        proteomics_sample_type = trim_scalar(input$proteomics_sample_type),
+        proteomics_sample_type = join_values(input$proteomics_sample_type),
         proteomics_sample_type_other = trim_scalar(input$proteomics_sample_type_other),
         gel_image_confirmation = 0L,
         proteomics_acquisition_mode = trim_scalar(input$proteomics_acquisition_mode),
