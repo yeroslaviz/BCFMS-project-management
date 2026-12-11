@@ -4723,17 +4723,13 @@ server <- function(input, output, session) {
         tabPanel(
           "Project",
           warning_banner(compact = TRUE),
-          fluidRow(
-            column(
-              6,
+          div(
+            class = "project-edit-summary-layout",
+            div(
               class = "project-edit-summary-left",
               textInput("edit_project_name", "Sample/project name", value = project$project_name),
               textInput("edit_responsible_user", "Responsible user", value = project$responsible_user),
               textInput("edit_submitter_email", "Submitter email", value = project$submitter_email),
-              if (!identical(scalar_text(project$project_type), "intact_mass")) fluidRow(
-                column(6, readonly_numeric_input("edit_num_samples", "Biological Samples", value = project$num_samples, min = 0, step = 1)),
-                column(6, numericInput("edit_technical_replicates", "Technical replicates", value = project$technical_replicates %||% 0, min = 0, step = 1))
-              ),
               if (can_edit_all_projects()) selectizeInput(
                 "edit_technician_user_ids",
                 "Assigned technicians",
@@ -4743,9 +4739,13 @@ server <- function(input, output, session) {
                 options = list(placeholder = "Select one or more technicians")
               )
             ),
-            column(
-              6,
+            div(
               class = "project-edit-summary-right",
+              if (!identical(scalar_text(project$project_type), "intact_mass")) div(
+                class = "project-edit-sample-counts",
+                readonly_numeric_input("edit_num_samples", "Biological Samples", value = project$num_samples, min = 0, step = 1),
+                numericInput("edit_technical_replicates", "Technical replicates", value = project$technical_replicates %||% 0, min = 0, step = 1)
+              ),
               uiOutput("edit_status_history")
             )
           ),

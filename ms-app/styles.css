@@ -499,6 +499,19 @@ body {
   white-space: nowrap;
 }
 
+.project-edit-summary-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 35fr) minmax(0, 65fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.project-edit-sample-counts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
 .activity-history {
   margin: 0 0 20px;
   padding: 14px;
@@ -524,7 +537,7 @@ body {
 .activity-history-table {
   width: 100%;
   min-width: 0;
-  table-layout: fixed;
+  table-layout: auto;
   border-collapse: collapse;
   color: #30455b;
   font-size: 12px;
@@ -543,13 +556,13 @@ body {
   padding: 8px 6px;
   border-bottom: 1px solid #e6ecef;
   vertical-align: middle;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
 }
 
-.activity-history-table th:nth-child(1) { width: 25%; }
-.activity-history-table th:nth-child(2) { width: 23%; }
-.activity-history-table th:nth-child(3) { width: 34%; }
-.activity-history-table th:nth-child(4) { width: 18%; }
+.activity-history-table th:nth-child(1) { width: 24%; }
+.activity-history-table th:nth-child(2) { width: 22%; }
+.activity-history-table th:nth-child(3) { width: 38%; }
+.activity-history-table th:nth-child(4) { width: 16%; }
 
 .activity-history-table tbody tr:nth-child(odd) {
   background: #f7f9fa;
@@ -560,7 +573,7 @@ body {
 }
 
 .activity-when {
-  white-space: normal;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 
@@ -578,13 +591,17 @@ body {
 .activity-history-table .status-badge {
   max-width: 100%;
   padding: 3px 7px;
-  white-space: normal;
+  white-space: nowrap;
   line-height: 1.2;
 }
 
 @media (max-width: 767px) {
+  .project-edit-summary-layout {
+    grid-template-columns: 1fr;
+  }
+
   .project-edit-summary-right {
-    margin-top: 12px;
+    margin-top: 0;
   }
 }
 
