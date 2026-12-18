@@ -2247,7 +2247,7 @@ send_ms_submission_email <- function(con, project, samples, sample_table_path) {
     "",
     paste0("A new Mass Spectrometry Core Facility ", project_type, " project was submitted."),
     "",
-    paste0("The tab-delimited sample overview table and the submission form can be found in the project folder ", basename(project$project_folder[[1]]), "."),
+    paste0("The Excel sample sheet and the submission form can be found in the project folder ", basename(project$project_folder[[1]]), "."),
     "",
     "Please check for further information:",
     paste0("(Windows) ", private_paths$windows),
@@ -2656,17 +2656,6 @@ sample_rows_from_table <- function(sample_table) {
   )
 }
 
-write_normalized_sample_table <- function(sample_table, file) {
-  utils::write.table(
-    sample_table,
-    file = file,
-    sep = "\t",
-    row.names = FALSE,
-    quote = FALSE,
-    na = ""
-  )
-}
-
 copy_file_maybe_gzip <- function(source, destination, compress = FALSE) {
   if (!compress) {
     file.copy(source, destination, overwrite = TRUE)
@@ -2908,16 +2897,25 @@ store_upload_set <- function(con, project_id, upload, file_type, folder, usernam
 
 store_sample_table_upload <- function(con, project_id, upload, sample_table, project_type, folder, username) {
   if (is.null(sample_table) || nrow(sample_table) == 0) return(character())
+  if (is.null(upload) || nrow(upload) == 0 || !file.exists(upload$datapath[[1]])) {
+    stop("The validated .xlsx sample sheet is no longer available for storage.")
+  }
+  if (!identical(safe_file_ext(upload$name[[1]]), "xlsx")) {
+    stop("Only .xlsx sample sheets can be stored.")
+  }
 
-  original <- if (!is.null(upload) && nrow(upload) > 0) upload$name[[1]] else paste0(project_type, "_sample_table.txt")
+  original <- upload$name[[1]]
   stored_name <- paste0(
     format(Sys.time(), "%Y%m%d%H%M%S"),
-    "_sample_table_",
+    "_sample_sheet_",
     sanitize_path_part(project_type),
-    ".txt"
+    ".xlsx"
   )
   destination <- file.path(folder, stored_name)
-  write_normalized_sample_table(sample_table, destination)
+  copied <- file.copy(upload$datapath[[1]], destination, overwrite = TRUE, copy.mode = FALSE)
+  if (length(copied) != 1 || is.na(copied) || !copied) {
+    stop("Could not store the uploaded .xlsx sample sheet in the project folder.")
+  }
   set_project_path_mode(destination, "0666")
   checksum <- digest::digest(file = destination, algo = "sha256")
 
@@ -2928,7 +2926,7 @@ store_sample_table_upload <- function(con, project_id, upload, sample_table, pro
     stored_name = stored_name,
     path = normalizePath(destination, mustWork = FALSE),
     size_bytes = file.info(destination)$size,
-    mime_type = "text/tab-separated-values",
+    mime_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     checksum = checksum,
     uploaded_by = username
   ))
@@ -4754,11 +4752,11 @@ server <- function(input, output, session) {
       copy_project_artifact(submission_pdf, project$public_project_folder[[1]])
       sample_path <- unlist(stored_paths$sample_table, use.names = FALSE)
       if (length(sample_path) > 0 && file.exists(sample_path)) {
-        renamed_sample_path <- file.path(project$project_folder[[1]], paste0(folder_stem, "_Sample_table.txt"))
+        renamed_sample_path <- file.path(project$project_folder[[1]], paste0(folder_stem, "_Sample_sheet.xlsx"))
         if (!identical(normalizePath(sample_path, mustWork = FALSE), normalizePath(renamed_sample_path, mustWork = FALSE))) {
           renamed <- file.rename(sample_path, renamed_sample_path)
           if (length(renamed) != 1 || is.na(renamed) || !renamed) {
-            stop("Could not rename the normalized sample table: ", sample_path)
+            stop("Could not rename the stored Excel sample sheet: ", sample_path)
           }
           set_project_path_mode(renamed_sample_path, "0666")
           dbExecute(con, "UPDATE project_files SET stored_name = ?, path = ? WHERE project_id = ? AND file_type = 'sample_table'",
