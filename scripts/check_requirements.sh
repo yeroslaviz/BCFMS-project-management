@@ -52,6 +52,7 @@ r_packages=(
   digest
   DT
   readxl
+  openxlsx
   png
   rJava
   mailR

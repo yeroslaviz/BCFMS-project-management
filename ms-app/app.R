@@ -2698,6 +2698,27 @@ copy_file_maybe_gzip <- function(source, destination, compress = FALSE) {
   destination
 }
 
+write_first_worksheet_xlsx <- function(source, destination) {
+  if (!requireNamespace("openxlsx", quietly = TRUE)) {
+    stop("The server is missing the openxlsx package required to store first-sheet-only .xlsx files.")
+  }
+  workbook <- openxlsx::loadWorkbook(source)
+  worksheet_names <- names(workbook)
+  if (length(worksheet_names) == 0) {
+    stop("The uploaded .xlsx sample sheet does not contain a worksheet.")
+  }
+  if (length(worksheet_names) > 1) {
+    for (worksheet_name in rev(worksheet_names[-1])) {
+      openxlsx::removeWorksheet(workbook, worksheet_name)
+    }
+  }
+  openxlsx::saveWorkbook(workbook, destination, overwrite = TRUE)
+  if (!file.exists(destination)) {
+    stop("Could not create the first-sheet-only .xlsx sample sheet.")
+  }
+  invisible(destination)
+}
+
 set_project_path_mode <- function(path, mode) {
   changed <- Sys.chmod(path, mode = mode, use_umask = FALSE)
   if (length(changed) != 1 || is.na(changed) || !changed) {
@@ -2936,10 +2957,7 @@ store_sample_table_upload <- function(con, project_id, upload, sample_table, pro
     ".xlsx"
   )
   destination <- file.path(folder, stored_name)
-  copied <- file.copy(upload$datapath[[1]], destination, overwrite = TRUE, copy.mode = FALSE)
-  if (length(copied) != 1 || is.na(copied) || !copied) {
-    stop("Could not store the uploaded .xlsx sample sheet in the project folder.")
-  }
+  write_first_worksheet_xlsx(upload$datapath[[1]], destination)
   set_project_path_mode(destination, "0666")
   checksum <- digest::digest(file = destination, algo = "sha256")
 
