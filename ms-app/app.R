@@ -91,7 +91,7 @@ submitted_status_requires_acceptance <- function(current_status, requested_statu
 
 status_missing_facility_fields <- function(status, column_type, ms_machine) {
   measurement_statuses <- c(
-    "Sample prep", "MS-Measurement", "Data Analysis", "Results sent",
+    "MS-Measurement", "Data Analysis", "Results sent",
     "Measurement in progress", "Data analysis", "Data released", "Completed"
   )
   if (!(trim_scalar(status) %in% measurement_statuses)) return(character())
@@ -104,9 +104,33 @@ status_missing_facility_fields <- function(status, column_type, ms_machine) {
 
 status_requires_data_acquisition <- function(status) {
   trim_scalar(status) %in% c(
-    "Data Analysis", "Results sent",
-    "Data analysis", "Data released", "Completed"
+    "MS-Measurement", "Data Analysis", "Results sent",
+    "Measurement in progress", "Data analysis", "Data released", "Completed"
   )
+}
+
+project_status_choices <- function(project_type, current_status = "") {
+  project_type <- trim_scalar(project_type)
+  current_status <- trim_scalar(current_status)
+  choices <- ms_status_options
+  labels <- choices
+
+  if (identical(project_type, "intact_mass")) {
+    keep <- choices != "Sample prep"
+    choices <- choices[keep]
+    labels <- labels[keep]
+    if (identical(current_status, "Sample prep")) {
+      insert_after <- match("Sample arrival", choices)
+      choices <- append(choices, "Sample prep", after = insert_after)
+      labels <- append(labels, "Sample prep (legacy current status)", after = insert_after)
+    }
+  }
+
+  if (nzchar(current_status) && !(current_status %in% choices)) {
+    choices <- c(choices, current_status)
+    labels <- c(labels, current_status)
+  }
+  stats::setNames(choices, labels)
 }
 
 data_acquisition_is_informative <- function(value) {
@@ -4903,13 +4927,13 @@ server <- function(input, output, session) {
           if (can_edit_all_projects()) fluidRow(
             column(6, selectInput(
               "edit_column_type",
-              "Column Type (required from Sample prep)",
+              "Column Type (required from MS-Measurement)",
               choices = c("Not set" = "", column_type_choices),
               selected = scalar_text(project$column_type)
             )),
             column(6, selectInput(
               "edit_ms_machine",
-              "MS Machine (required from Sample prep)",
+              "MS Machine (required from MS-Measurement)",
               choices = c("Not set" = "", ms_machine_choices),
               selected = scalar_text(project$ms_machine)
             ))
@@ -4935,7 +4959,7 @@ server <- function(input, output, session) {
           if (can_edit_all_projects() && identical(scalar_text(project$project_type), "proteomics")) {
             selectInput(
               "edit_proteomics_acquisition_mode",
-              "Proteomics acquisition mode (required from Data Analysis)",
+              "Proteomics acquisition mode (required from MS-Measurement)",
               choices = c("Not set" = "", proteomics_acquisition_choices),
               selected = actual_data_acquisition
             )
@@ -4943,17 +4967,14 @@ server <- function(input, output, session) {
           if (can_edit_all_projects() && identical(scalar_text(project$project_type), "metabolomics")) {
             selectInput(
               "edit_metabolomics_acquisition_mode",
-              "Metabolomics acquisition mode (required from Data Analysis)",
+              "Metabolomics acquisition mode (required from MS-Measurement)",
               choices = c("Not set" = "", metabolomics_acquisition_choices),
               selected = actual_data_acquisition
             )
           },
           if (can_edit_all_projects()) {
             current_status <- scalar_text(project$status, "Submitted")
-            status_choices <- ms_status_options
-            if (!(current_status %in% status_choices)) {
-              status_choices <- c(status_choices, current_status)
-            }
+            status_choices <- project_status_choices(project$project_type, current_status)
             selectInput("edit_status", "Project status", choices = status_choices, selected = current_status)
           },
           if (can_manage_project_costs()) tagList(
@@ -5285,7 +5306,7 @@ server <- function(input, output, session) {
         paste0(
           paste(missing_facility_fields, collapse = " and "),
           if (length(missing_facility_fields) == 1) " is" else " are",
-          " required before the project can move to Sample prep or a later status."
+          " required before the project can move to MS-Measurement or a later status."
         ),
         type = "error",
         duration = 10
@@ -5305,7 +5326,7 @@ server <- function(input, output, session) {
         !data_acquisition_is_informative(requested_data_acquisition)
     ) {
       showNotification(
-        "Please select the actual data acquisition mode (not 'Discuss with facility') before moving the project to Data Analysis or a later status.",
+        "Please select the actual data acquisition mode (not 'Discuss with facility') before moving the project to MS-Measurement or a later status.",
         type = "error",
         duration = 10
       )

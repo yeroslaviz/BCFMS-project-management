@@ -32,6 +32,7 @@ execute:
 1. Verified that the revised Intact, Proteomics, and Metabolomics workbooks retain the first-tab schemas, mandatory/optional boundaries, and dropdown values expected by the application.
 2. Confirmed that the additional locked example tabs do not affect first-tab parsing or sample-count, replicate, type-matching, and cost calculations.
 3. Changed project storage to preserve the complete uploaded sample sheet as `.xlsx` in the private and public pool folders instead of writing a tab-delimited TXT copy.
+4. Moved the Column Type, MS Machine, and applicable Acquisition Mode requirements to the **MS-Measurement** status, and removed **Sample prep** from the Intact project workflow.
 
 ## Changes on 11.12.2026
 
