@@ -89,7 +89,7 @@ To initialize a missing database or apply migrations and seed checks to an exist
 
 ```bash
 cd /srv/shiny-server/ms-app
-sudo -u shiny Rscript setup_database.R
+sudo -u mscf-shiny-user Rscript setup_database.R
 ```
 
 Existing rows are preserved by default. Never set `MS_RESET_DB=1` during a routine deployment. That setting deliberately deletes and rebuilds the target database.
@@ -106,7 +106,7 @@ Changes to `ms_landing_text_defaults` require an explicit one-time synchronizati
 
 ```bash
 cd /srv/shiny-server/ms-app
-sudo -u shiny Rscript apply_content_defaults.R
+sudo -u mscf-shiny-user Rscript apply_content_defaults.R
 sudo systemctl restart shiny-server
 ```
 
@@ -129,13 +129,13 @@ Run the backup script from the repository checkout. Store backups outside the de
 
 ```bash
 cd /home/yeroslaviz/BCFMS-project-management
-sudo install -d -o shiny -g shiny -m 750 /srv/ms-app-data/db-backups
+sudo install -d -o mscf-shiny-user -g b_ms -m 750 /srv/ms-app-data/db-backups
 backup_file="/srv/ms-app-data/db-backups/ms_projects_$(date +%Y%m%d_%H%M%S).sqlite"
-sudo -u shiny Rscript scripts/backup_database.R \
+sudo -u mscf-shiny-user Rscript scripts/backup_database.R \
   /srv/shiny-server/ms-app/ms_projects.db \
   "$backup_file"
-sudo -u shiny sqlite3 "$backup_file" 'PRAGMA integrity_check;'
-sudo -u shiny sha256sum "$backup_file"
+sudo -u mscf-shiny-user sqlite3 "$backup_file" 'PRAGMA integrity_check;'
+sudo -u mscf-shiny-user sha256sum "$backup_file"
 ```
 
 The backup script uses SQLite's backup mechanism and refuses to overwrite an existing destination. Both integrity checks must return `ok`. Record the SHA-256 checksum with the backup.
@@ -149,17 +149,84 @@ sudo rsync -av /srv/ms-app-data/public_pending_pool/ /secure/backups/public_pend
 
 Back up `MS_UPLOAD_ROOT` and `MS_PUBLIC_ROOT` using the facility storage system's snapshot or backup procedure. Do not assume that the SQLite backup contains project uploads or generated public artifacts.
 
+### Reset production project data
+
+Use `scripts/clear_projects.R` when testing is finished and the existing production database should be retained with no submitted projects. The reset preserves users, roles, budget holders, project types, reference organisms, controlled options, custom costs, active/inactive settings, landing-page content, email templates, and backup history.
+
+The reset removes every row linked to a project, including sample rows, uploaded-file metadata, status and activity history, technician assignments, generated-document metadata, queued project mail, and project-related email logs. It resets the corresponding SQLite sequences. The script discovers tables that reference `projects` through foreign keys, so newly added project-linked tables are included automatically.
+
+The SQLite database contains file metadata and paths, not the physical private/public project folders. `clear_projects.R` does not delete files from `MS_UPLOAD_ROOT`, `MS_PUBLIC_ROOT`, or their fallback directories. Clean those files separately after the database reset and backup have been verified.
+
+#### 1. Run a dry run
+
+From the repository checkout, run the script without `--confirm`. The dry run is read-only and prints the rows that would be removed:
+
+```bash
+cd /home/yeroslaviz/BCFMS-project-management
+sudo -u mscf-shiny-user Rscript scripts/clear_projects.R \
+  /srv/shiny-server/ms-app/ms_projects.db
+```
+
+The dry run intentionally ends with `Dry run only; no rows were changed`. Review all displayed counts before continuing.
+
+#### 2. Stop Shiny and run the confirmed reset
+
+The confirmed reset must run while Shiny Server is stopped so no session can submit or update a project during cleanup. Create the persistent backup directory with the runtime account as owner, then pass an explicit backup path to the script:
+
+```bash
+sudo systemctl stop shiny-server
+
+sudo install -d \
+  -o mscf-shiny-user \
+  -g b_ms \
+  -m 750 \
+  /srv/ms-app-data/db-backups
+
+backup_file="/srv/ms-app-data/db-backups/ms_projects_before_cleanup_$(date +%Y%m%d_%H%M%S).sqlite"
+
+sudo -u mscf-shiny-user Rscript scripts/clear_projects.R \
+  /srv/shiny-server/ms-app/ms_projects.db \
+  "$backup_file" \
+  --confirm
+```
+
+Before deleting any rows, the script creates the backup with SQLite's backup mechanism and requires its integrity check to return `ok`. If backup creation fails, for example with `unable to open database file`, no cleanup has occurred. Verify that the backup directory exists and is writable by `mscf-shiny-user` before trying again.
+
+#### 3. Verify and restart
+
+Do not restart the application until the cleanup reports success. Verify the cleaned database and backup:
+
+```bash
+sudo -u mscf-shiny-user sqlite3 \
+  /srv/shiny-server/ms-app/ms_projects.db \
+  'PRAGMA integrity_check; PRAGMA foreign_key_check; SELECT COUNT(*) AS remaining_projects FROM projects;'
+
+sudo -u mscf-shiny-user sqlite3 \
+  "$backup_file" \
+  'PRAGMA integrity_check;'
+```
+
+The production-database check must print `ok`, no foreign-key violation rows, and `0` remaining projects. The backup check must print `ok`. Then restart Shiny and check the service:
+
+```bash
+sudo systemctl start shiny-server
+sudo systemctl status shiny-server --no-pager
+curl -Ik https://mscf-vm.biochem.mpg.de/ms-app/
+```
+
+If the reset fails after the backup was created, keep Shiny stopped, retain the reported backup path, and investigate before restarting or restoring anything.
+
 ### Test a recovery
 
 Restore to a separate path first:
 
 ```bash
 cd /srv/shiny-server/ms-app
-sudo -u shiny env \
+sudo -u mscf-shiny-user env \
   MS_DB_FILE=/private/tmp/ms_projects_restore_test.db \
   MS_RESTORE_DB_FROM=/srv/ms-app-data/db-backups/ms_projects_YYYYMMDD_HHMMSS.sqlite \
   Rscript setup_database.R
-sudo -u shiny sqlite3 /private/tmp/ms_projects_restore_test.db 'PRAGMA integrity_check;'
+sudo -u mscf-shiny-user sqlite3 /private/tmp/ms_projects_restore_test.db 'PRAGMA integrity_check;'
 ```
 
 Compare important table counts between production and the test restore:
@@ -167,9 +234,9 @@ Compare important table counts between production and the test restore:
 ```bash
 for table in projects project_samples controlled_options option_costs users project_status_history; do
   printf '%-28s production=' "$table"
-  sudo -u shiny sqlite3 /srv/shiny-server/ms-app/ms_projects.db "SELECT COUNT(*) FROM $table;"
+  sudo -u mscf-shiny-user sqlite3 /srv/shiny-server/ms-app/ms_projects.db "SELECT COUNT(*) FROM $table;"
   printf '%-28s restored=' "$table"
-  sudo -u shiny sqlite3 /private/tmp/ms_projects_restore_test.db "SELECT COUNT(*) FROM $table;"
+  sudo -u mscf-shiny-user sqlite3 /private/tmp/ms_projects_restore_test.db "SELECT COUNT(*) FROM $table;"
 done
 ```
 
@@ -182,12 +249,12 @@ Deploy the application code and configure `.Renviron` first. Restore the upload 
 ```bash
 sudo systemctl stop shiny-server
 cd /srv/shiny-server/ms-app
-sudo -u shiny env \
+sudo -u mscf-shiny-user env \
   MS_DB_FILE=/srv/shiny-server/ms-app/ms_projects.db \
   MS_RESTORE_DB_FROM=/secure/backups/ms_projects.sqlite \
   MS_RESET_DB=1 \
   Rscript setup_database.R
-sudo -u shiny sqlite3 /srv/shiny-server/ms-app/ms_projects.db 'PRAGMA integrity_check;'
+sudo -u mscf-shiny-user sqlite3 /srv/shiny-server/ms-app/ms_projects.db 'PRAGMA integrity_check;'
 sudo systemctl start shiny-server
 ```
 
@@ -200,7 +267,7 @@ This rollback restores application code only and leaves the current database in 
 ```bash
 sudo systemctl stop shiny-server
 sudo rsync -av --delete --exclude 'ms_projects.db' /srv/shiny-server/ms-app.backup_YYYYMMDD_HHMM/ /srv/shiny-server/ms-app/
-sudo chown -R shiny:shiny /srv/shiny-server/ms-app
+sudo chown -R mscf-shiny-user:b_ms /srv/shiny-server/ms-app
 sudo systemctl start shiny-server
 sudo systemctl restart apache2
 ```
