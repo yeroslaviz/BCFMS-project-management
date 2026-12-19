@@ -42,32 +42,49 @@ if (!identical(integrity, "ok")) {
   stop("Source database integrity check failed: ", integrity)
 }
 
-project_tables <- c(
-  "projects",
-  "project_samples",
-  "project_files",
-  "project_status_history",
-  "project_documents",
-  "mail_delivery_queue"
-)
-missing_tables <- setdiff(c(project_tables, "email_logs"), dbListTables(con))
-if (length(missing_tables) > 0) {
-  stop("Required tables are missing: ", paste(missing_tables, collapse = ", "))
+if (!"projects" %in% dbListTables(con)) {
+  stop("Required table is missing: projects")
 }
 
-counts <- vapply(
-  project_tables,
-  function(table_name) {
-    dbGetQuery(con, paste0("SELECT COUNT(*) AS n FROM ", dbQuoteIdentifier(con, table_name)))$n[[1]]
-  },
-  numeric(1)
-)
-counts <- c(
-  counts,
-  project_email_logs = dbGetQuery(
+project_foreign_keys <- lapply(dbListTables(con), function(table_name) {
+  foreign_keys <- dbGetQuery(
     con,
-    "SELECT COUNT(*) AS n FROM email_logs WHERE project_id IS NOT NULL"
+    paste0("PRAGMA foreign_key_list(", dbQuoteIdentifier(con, table_name), ")")
+  )
+  foreign_keys <- foreign_keys[foreign_keys$table == "projects", , drop = FALSE]
+  if (nrow(foreign_keys) == 0) return(NULL)
+  list(table = table_name, columns = unique(foreign_keys$from))
+})
+project_foreign_keys <- Filter(Negate(is.null), project_foreign_keys)
+project_foreign_keys <- project_foreign_keys[
+  order(vapply(project_foreign_keys, `[[`, character(1), "table"))
+]
+
+project_row_predicate <- function(link) {
+  paste(
+    paste0(dbQuoteIdentifier(con, link$columns), " IS NOT NULL"),
+    collapse = " OR "
+  )
+}
+
+count_linked_rows <- function(link) {
+  dbGetQuery(
+    con,
+    paste0(
+      "SELECT COUNT(*) AS n FROM ",
+      dbQuoteIdentifier(con, link$table),
+      " WHERE ",
+      project_row_predicate(link)
+    )
   )$n[[1]]
+}
+
+counts <- c(
+  projects = dbGetQuery(con, "SELECT COUNT(*) AS n FROM projects")$n[[1]],
+  setNames(
+    vapply(project_foreign_keys, count_linked_rows, numeric(1)),
+    vapply(project_foreign_keys, `[[`, character(1), "table")
+  )
 )
 
 message("Project-linked rows that would be removed:")
@@ -93,18 +110,26 @@ if (!identical(backup_integrity, "ok")) {
 dbDisconnect(backup_con)
 
 invisible(dbWithTransaction(con, {
-  # email_logs has a non-cascading foreign key in migrated production databases.
-  dbExecute(con, "DELETE FROM email_logs WHERE project_id IS NOT NULL")
-  # Delete child rows explicitly as well as relying on cascades. This also
-  # removes legacy orphans created while foreign-key enforcement was disabled.
-  dbExecute(con, "DELETE FROM project_samples")
-  dbExecute(con, "DELETE FROM project_files")
-  dbExecute(con, "DELETE FROM project_status_history")
-  dbExecute(con, "DELETE FROM project_documents")
-  dbExecute(con, "DELETE FROM mail_delivery_queue")
+  # Delete every directly linked row explicitly instead of relying only on
+  # cascades. This also removes legacy orphans created while foreign-key
+  # enforcement was disabled and covers newly added project-linked tables.
+  for (link in project_foreign_keys) {
+    dbExecute(
+      con,
+      paste0(
+        "DELETE FROM ",
+        dbQuoteIdentifier(con, link$table),
+        " WHERE ",
+        project_row_predicate(link)
+      )
+    )
+  }
   dbExecute(con, "DELETE FROM projects")
 
-  sequence_tables <- c(project_tables, "email_logs")
+  sequence_tables <- c(
+    "projects",
+    vapply(project_foreign_keys, `[[`, character(1), "table")
+  )
   placeholders <- paste(rep("?", length(sequence_tables)), collapse = ", ")
   dbExecute(
     con,
@@ -119,18 +144,8 @@ if (nrow(foreign_key_violations) > 0) {
 }
 
 remaining_projects <- dbGetQuery(con, "SELECT COUNT(*) AS n FROM projects")$n[[1]]
-remaining_project_logs <- dbGetQuery(
-  con,
-  "SELECT COUNT(*) AS n FROM email_logs WHERE project_id IS NOT NULL"
-)$n[[1]]
-remaining_child_rows <- sum(vapply(
-  setdiff(project_tables, "projects"),
-  function(table_name) {
-    dbGetQuery(con, paste0("SELECT COUNT(*) AS n FROM ", dbQuoteIdentifier(con, table_name)))$n[[1]]
-  },
-  numeric(1)
-))
-if (remaining_projects != 0 || remaining_project_logs != 0 || remaining_child_rows != 0) {
+remaining_child_rows <- sum(vapply(project_foreign_keys, count_linked_rows, numeric(1)))
+if (remaining_projects != 0 || remaining_child_rows != 0) {
   stop("Cleanup verification failed; restore the verified backup.")
 }
 
